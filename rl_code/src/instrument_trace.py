@@ -22,7 +22,8 @@ class TraceWriter:
                                      "gsp_slot", "test_mode", "pred_noise", "gsp_used",
                                      "ablation_mode", "actor_action", "actor_greedy",
                                      "feature_stats", "gsp_head_input")}
-        self._learn = {k: [] for k in ("actor_step", "gsp_step", "gsp_attempt")}
+        self._learn = {k: [] for k in ("actor_step", "gsp_step", "gsp_attempt",
+                                        "gsp_head_digest")}
         self._reward = {k: [] for k in ("rew_step", "rew_robot", "env_reward", "shaping",
                                        "gsp_reward")}
 
@@ -48,10 +49,12 @@ class TraceWriter:
         self._act["feature_stats"].append(_vector(feature_stats))
         self._act["gsp_head_input"].append(_vector(gsp_head_input))
 
-    def record_learn(self, actor_step: int, gsp_step: int, gsp_attempt: int):
+    def record_learn(self, actor_step: int, gsp_step: int, gsp_attempt: int,
+                     gsp_head_digest: str = ""):
         self._learn["actor_step"].append(int(actor_step))
         self._learn["gsp_step"].append(int(gsp_step))
         self._learn["gsp_attempt"].append(int(gsp_attempt))
+        self._learn["gsp_head_digest"].append(str(gsp_head_digest))
 
     def record_reward(self, step: int, robot: int, env_reward: float, shaping: float,
                       gsp_reward: float):
@@ -67,7 +70,8 @@ class TraceWriter:
         arrays = {k: np.asarray(v, dtype=_ACT_DTYPES.get(k))
                   for k, v in self._act.items()}
         arrays["weights_digest"] = np.array(["" if weights_digest is None else weights_digest])
-        arrays.update({k: np.asarray(v, dtype=np.int64) for k, v in self._learn.items()})
+        arrays.update({k: np.asarray(v, dtype=np.str_ if k == "gsp_head_digest" else np.int64)
+                       for k, v in self._learn.items()})
         arrays.update({k: np.asarray(v, dtype=np.int64 if k in ("rew_step", "rew_robot")
                                      else np.float64) for k, v in self._reward.items()})
         arrays["rew_episode"] = np.full(len(self._reward["rew_step"]), self.episode,

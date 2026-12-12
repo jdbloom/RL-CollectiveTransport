@@ -116,3 +116,12 @@ def test_stats_snapshot():
     stats = RunningStandardizer(dim=1)
     stats.update(np.array([1.0, 3.0]))
     np.testing.assert_allclose(stats_snapshot(stats), [2.0, 2.0, np.sqrt(1.0 + 1e-5)])
+
+
+def test_learn_rows_carry_head_digest(tmp_path):
+    writer = TraceWriter(str(tmp_path), max_steps=10)
+    writer.record_learn(1, 0, 1, "aa")
+    writer.record_learn(2, 1, 2, "bb")
+    writer.record_learn(3, -1, -1)
+    ep0 = np.load(writer.close())
+    assert ep0["gsp_head_digest"].tolist() == ["aa", "bb", ""]

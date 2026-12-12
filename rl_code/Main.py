@@ -16,6 +16,7 @@ from src.zmq_diagnostics import DiagnosticSocket
 from src.diagnostics import ExperimentLogger
 from src.instrument_trace import TraceWriter, CallCounter, checkpoint_digest, stats_snapshot
 from src.determinism import apply_determinism_settings
+from src.gsp_offset import EpisodeOffsetMeter, gsp_learning_offset
 
 #from python_code.comms_viz import viz
 
@@ -93,6 +94,8 @@ if args.model_path is not None:
     model_file_path = os.path.join(containing_folder, args.model_path)
 learning_scheme = config['LEARNING_SCHEME']
 learn_every = int(config.get('LEARN_EVERY', 1))
+if config['GSP']:
+    _gsp_offset = gsp_learning_offset(config)
 port = str(config['PORT'])
 test_mode = args.test
 train_mode = not test_mode
@@ -587,6 +590,12 @@ if not isinstance(_instrument_trace, bool):
     raise ValueError(f"INSTRUMENT_TRACE must be a bool, got {_instrument_trace!r}")
 _trace = None
 _trace_gsp_attempts = None
+_offset_meter = None
+if config['GSP']:
+    _offset_models = models if args.independent_learning else [model]
+    _offset_counters = {id(m): CallCounter(m, 'learn_gsp') for m in _offset_models}
+    _offset_meter = EpisodeOffsetMeter(_gsp_offset, _offset_models,
+                                       lambda m: _offset_counters[id(m)].count)
 if _instrument_trace:
     if args.independent_learning:
         raise ValueError("INSTRUMENT_TRACE requires the shared CTDE model "
@@ -605,7 +614,7 @@ if _instrument_trace:
                 "INSTRUMENT_TRACE supports only the stateless DDPG GSP head "
                 f"(got scheme={_trace_gsp_scheme}, recurrent={model.recurrent_gsp}, "
                 f"attention={model.attention_gsp})")
-        _trace_gsp_attempts = CallCounter(model, 'learn_gsp')
+        _trace_gsp_attempts = _offset_counters[id(model)]
     _trace_max_steps = config.get('INSTRUMENT_TRACE_MAX_STEPS')
     if _trace_max_steps is None:
         _trace_max_steps = config.get('EPISODE_TIME')
@@ -624,7 +633,9 @@ def _trace_record_learn():
     _trace.record_learn(
         model.networks['learn_step_counter'],
         -1 if _trace_gsp_attempts is None else model.gsp_networks['learn_step_counter'],
-        -1 if _trace_gsp_attempts is None else _trace_gsp_attempts.count)
+        -1 if _trace_gsp_attempts is None else _trace_gsp_attempts.count,
+        '' if _trace_gsp_attempts is None
+        else checkpoint_digest({'actor': model.gsp_networks['actor'].state_dict()}))
 
 
 def _trace_weights_digest():
@@ -891,6 +902,8 @@ try:
         # phase gating + first-episodes engaged-path range logging). No-op off.
         _restore_splice.set_episode(ep_counter)
         log.info("Episode %d starting", ep_counter)
+        if _offset_meter is not None:
+            _offset_meter.start_episode()
 
         if not exp_done:
             time_steps = 0
@@ -2907,6 +2920,8 @@ try:
                                 _json_ckpt.dump(idx, open(idx_path, 'w'))
                             except Exception as _e:
                                 log.warning(f'GSP checkpoint save failed at ep {ep_counter}: {_e}')
+                        if _offset_meter is not None:
+                            log.info(_offset_meter.end_episode())
                         if _trace is not None:
                             if _trace.episode != ep_counter:
                                 raise RuntimeError(
