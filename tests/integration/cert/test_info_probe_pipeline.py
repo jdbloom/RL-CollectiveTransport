@@ -53,7 +53,8 @@ def test_pipeline_end_to_end(tmp_path):
     main(["probe", "--eval", str(tmp_path / "eval"), "--n-boot", "100", "--n-perm", "200",
           "--out", str(tmp_path / "probe.json")])
     r = json.loads((tmp_path / "probe.json").read_text())
-    assert r["n_episodes"] == 4 and r["n_crashed"] == 0
+    assert r["crashes"] == {"2000": [0, 4]} and r["seeds"] == [2000]
+    assert r["arm"] == "IC" and r["model_num"] == 0
     assert r["n_rows"] == 4 * (EPISODE_TIME - 1) * 4
     assert r["verdict"]["verdict"] in {"PASS", "FAIL", "INVALID"}
     assert np.isfinite(r["target"]["delta"]) and np.isfinite(r["control"]["delta"])

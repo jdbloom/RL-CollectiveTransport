@@ -85,17 +85,23 @@ def permutation_null(own: np.ndarray, neigh: np.ndarray, y: np.ndarray, groups: 
     return null
 
 
-def verdict(target: dict, null: np.ndarray, control: dict, n_crashed: int, n_episodes: int,
+def verdict(target: dict, null: np.ndarray, control: dict, crashes: dict,
             threshold: float = 0.05) -> dict:
+    """crashes: {seed: (n_crashed, n_episodes)}; any seed above 10% crashed is INVALID."""
     if len(null) < MIN_PERMS:
         raise ValueError(f"pre-registered verdict needs >= {MIN_PERMS} permutations, "
                          f"got {len(null)}")
-    null_p95 = float(np.percentile(null, 95))
-    reasons = []
-    if control["ci_high"] >= 0.02:
+    reasons = [f"non-finite {where}.{field}"
+               for where, res in (("target", target), ("control", control))
+               for field in ("delta", "ci_low", "ci_high") if not np.isfinite(res[field])]
+    if not np.all(np.isfinite(null)):
+        reasons.append("non-finite null")
+    null_p95 = float(np.percentile(null, 95)) if np.all(np.isfinite(null)) else float("nan")
+    if np.isfinite(control["ci_high"]) and control["ci_high"] >= 0.02:
         reasons.append(f"control ci_high {control['ci_high']:.4f} >= 0.02")
-    if n_crashed > 0.1 * n_episodes:
-        reasons.append(f"{n_crashed}/{n_episodes} episodes crashed (> 10%)")
+    for seed, (n_crashed, n_episodes) in sorted(crashes.items()):
+        if 10 * n_crashed > n_episodes:
+            reasons.append(f"seed {seed}: {n_crashed}/{n_episodes} episodes crashed (> 10%)")
     if reasons:
         return {"verdict": "INVALID", "reasons": reasons, "null_p95": null_p95}
     checks = {"delta >= threshold": target["delta"] >= threshold,

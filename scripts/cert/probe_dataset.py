@@ -21,23 +21,38 @@ def _episode_files(trace_dir: Path):
 
 
 def _episode_rows(tr: dict, name: str):
+    episode = int(tr["episode"][0]) if tr["episode"].size else -1
     env_step = tr["env_step"]
+    if env_step.size == 0:
+        raise ValueError(f"{name}: episode {episode}: no env rows")
     theta = dict(zip(env_step.tolist(), tr["obj_heading"].tolist()))
     pbar = dict(zip(env_step.tolist(), tr["prox_filtered"]))
+    n_robots = int(tr["robot"].max()) + 1
+    if tr["prox_filtered"].shape[1] != n_robots:
+        raise ValueError(f"{name}: prox_filtered has {tr['prox_filtered'].shape[1]} columns "
+                         f"but act rows have {n_robots} robots")
+    no_slot = (tr["gsp_slot"] == -1).all(axis=1)
+    if no_slot.any() and tr["actor_input"].shape[1] != OBS_DIM:
+        raise ValueError(f"{name}: IC actor_input width {tr['actor_input'].shape[1]} "
+                         f"!= {OBS_DIM}; own would drop actor features")
     obs = {(int(s), int(i)): x[:OBS_DIM]
            for s, i, x in zip(tr["step"], tr["robot"], tr["actor_input"])}
-    n_robots = int(tr["robot"].max()) + 1
+    last = int(tr["step"].max())
     rows = []
-    for s, i in sorted(obs):
-        if (s + 1, i) not in obs:
-            continue
-        t = s - 1
-        if t not in theta or s not in theta:
-            raise ValueError(f"{name}: act step {s} has no env row {t} or {s}")
-        rows.append((obs[(s, i)],
-                     (pbar[t][(i - 1) % n_robots], pbar[t][(i + 1) % n_robots]),
-                     gsp_label(theta[t], theta[s]),
-                     obs[(s + 1, i)][GOAL_BEARING_INDEX]))
+    for s in range(int(tr["step"].min()), last):
+        for i in range(n_robots):
+            for step in (s, s + 1):
+                if (step, i) not in obs:
+                    raise ValueError(f"{name}: episode {episode}: no act row at step {step} "
+                                     f"for robot {i}")
+            t = s - 1
+            if t not in theta or s not in theta:
+                raise ValueError(f"{name}: episode {episode}: act step {s} has no env row "
+                                 f"{t} or {s}")
+            rows.append((obs[(s, i)],
+                         (pbar[t][(i - 1) % n_robots], pbar[t][(i + 1) % n_robots]),
+                         gsp_label(theta[t], theta[s]),
+                         obs[(s + 1, i)][GOAL_BEARING_INDEX]))
     return rows
 
 

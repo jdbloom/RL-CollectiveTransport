@@ -73,20 +73,55 @@ NULL = np.linspace(-0.01, 0.02, 200)
 CONTROL_OK = _res(0.0, -0.001, 0.001)
 
 
-@pytest.mark.parametrize("target,null,control,crashed,expected", [
-    (_res(0.10, 0.06, 0.14), NULL, CONTROL_OK, 0, "PASS"),
-    (_res(0.05, 0.01, 0.09), NULL, CONTROL_OK, 0, "PASS"),
-    (_res(0.049, 0.01, 0.09), NULL, CONTROL_OK, 0, "FAIL"),
-    (_res(0.10, 0.0, 0.2), NULL, CONTROL_OK, 0, "FAIL"),
-    (_res(0.10, 0.06, 0.14), np.full(200, 0.2), CONTROL_OK, 0, "FAIL"),
-    (_res(0.10, 0.06, 0.14), NULL, _res(0.0, -0.01, 0.02), 0, "INVALID"),
-    (_res(0.10, 0.06, 0.14), NULL, CONTROL_OK, 6, "INVALID"),
-    (_res(0.10, 0.06, 0.14), NULL, CONTROL_OK, 5, "PASS"),
+OK_SEEDS = {2000: (0, 50), 2001: (0, 50), 2002: (0, 50)}
+
+
+@pytest.mark.parametrize("target,null,control,expected", [
+    (_res(0.10, 0.06, 0.14), NULL, CONTROL_OK, "PASS"),
+    (_res(0.05, 0.01, 0.09), NULL, CONTROL_OK, "PASS"),
+    (_res(0.049, 0.01, 0.09), NULL, CONTROL_OK, "FAIL"),
+    (_res(0.10, 0.0, 0.2), NULL, CONTROL_OK, "FAIL"),
+    (_res(0.10, 0.06, 0.14), np.full(200, 0.2), CONTROL_OK, "FAIL"),
+    (_res(0.10, 0.06, 0.14), NULL, _res(0.0, -0.01, 0.02), "INVALID"),
 ])
-def test_verdict(target, null, control, crashed, expected):
-    assert verdict(target, null, control, n_crashed=crashed, n_episodes=50)["verdict"] == expected
+def test_verdict(target, null, control, expected):
+    assert verdict(target, null, control, crashes=OK_SEEDS)["verdict"] == expected
+
+
+@pytest.mark.parametrize("crashes,expected", [
+    ({2000: (5, 50), 2001: (5, 50), 2002: (5, 50)}, "PASS"),
+    ({2000: (6, 50), 2001: (0, 50), 2002: (0, 50)}, "INVALID"),
+    ({2000: (8, 50), 2001: (0, 50), 2002: (0, 50)}, "INVALID"),
+    ({2000: (1, 10)}, "PASS"),
+    ({2000: (2, 10)}, "INVALID"),
+])
+def test_verdict_crash_rule_is_per_seed(crashes, expected):
+    r = verdict(_res(0.10, 0.06, 0.14), NULL, CONTROL_OK, crashes=crashes)
+    assert r["verdict"] == expected
+    if expected == "INVALID":
+        assert any("crashed" in reason for reason in r["reasons"])
+
+
+@pytest.mark.parametrize("field,where", [
+    ("ci_high", "control"), ("delta", "control"), ("ci_low", "control"),
+    ("delta", "target"), ("ci_low", "target"), ("ci_high", "target"),
+])
+@pytest.mark.parametrize("bad", [np.nan, np.inf])
+def test_verdict_non_finite_is_invalid(field, where, bad):
+    target, control = _res(0.10, 0.06, 0.14), dict(CONTROL_OK)
+    {"target": target, "control": control}[where][field] = bad
+    r = verdict(target, NULL, control, crashes=OK_SEEDS)
+    assert r["verdict"] == "INVALID"
+    assert f"non-finite {where}.{field}" in r["reasons"]
+
+
+def test_verdict_non_finite_null_is_invalid():
+    null = NULL.copy()
+    null[3] = np.nan
+    r = verdict(_res(0.10, 0.06, 0.14), null, CONTROL_OK, crashes=OK_SEEDS)
+    assert r["verdict"] == "INVALID" and "non-finite null" in r["reasons"]
 
 
 def test_verdict_needs_200_perms():
     with pytest.raises(ValueError):
-        verdict(_res(0.1, 0.06, 0.14), NULL[:199], CONTROL_OK, n_crashed=0, n_episodes=50)
+        verdict(_res(0.1, 0.06, 0.14), NULL[:199], CONTROL_OK, crashes=OK_SEEDS)

@@ -5,6 +5,7 @@ Run from the repo root:  poetry run python -m scripts.cert.run_info_probe <train
 import argparse
 import json
 import re
+import subprocess
 import sys
 import time
 import traceback
@@ -19,7 +20,9 @@ from scripts.cert.info_probe import info_gain, permutation_null, verdict  # noqa
 from scripts.cert.launch import launch  # noqa: E402
 from scripts.cert.probe_dataset import build_dataset  # noqa: E402
 
+ARM = "IC"
 IC_OVERRIDES = {"GSP": False, "INSTRUMENT_TRACE": True}
+POOL_META = ("arm", "model_num", "episode_time", "config")
 SAVE_EVERY = 10
 EVAL_SEED_STRIDE = 1000
 TIMEOUT_PER_EPISODE_S = 3600
@@ -74,7 +77,7 @@ def evaluate(out: Path, base: dict, seed: int, model_dir: Path, model_num: int,
         try:
             run = launch(out, config, 1, eval_seed(seed, k), True, model_num, model_dir,
                          None, None, TIMEOUT_PER_EPISODE_S)
-        except (RuntimeError, OSError) as exc:
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
             errors.append({"episode": k, "seed": eval_seed(seed, k),
                            "error": "".join(traceback.format_exception_only(exc))[-2000:]})
             print(f"EVAL CRASHED episode={k} seed={eval_seed(seed, k)}: {exc}"[:500],
@@ -84,32 +87,37 @@ def evaluate(out: Path, base: dict, seed: int, model_dir: Path, model_num: int,
             raise RuntimeError(f"{run.run_dir}: no test-mode trace from a finished run")
         seconds.append(time.monotonic() - start)
         trace_dirs.append(str((run.run_dir / "trace").relative_to(out)))
-    return {"seed": seed, "model_dir": str(model_dir), "model_num": model_num,
+    return {"arm": ARM, "seed": seed, "model_dir": str(model_dir), "model_num": model_num,
             "episode_time": int(config["EPISODE_TIME"]), "n_episodes": n_episodes,
             "n_crashed": len(errors), "errors": errors, "trace_dirs": trace_dirs,
             "seconds_per_episode": seconds}
 
 
-def probe_results(data: dict, n_crashed: int, n_episodes: int, n_boot: int,
-                  n_perm: int) -> dict:
+def probe_results(data: dict, crashes: dict, n_boot: int, n_perm: int) -> dict:
     target = info_gain(data["own"], data["neigh"], data["y"], data["groups"], n_boot)
     control = info_gain(data["own"], data["neigh"], data["control"], data["groups"], n_boot)
     null = permutation_null(data["own"], data["neigh"], data["y"], data["groups"], n_perm,
                             np.random.default_rng(NULL_SEED))
     return {"target": target, "control": control, "null": null.tolist(),
-            "verdict": verdict(target, null, control, n_crashed, n_episodes),
-            "n_rows": int(data["y"].size), "n_episodes": n_episodes,
-            "n_crashed": n_crashed}
+            "verdict": verdict(target, null, control, crashes),
+            "n_rows": int(data["y"].size),
+            "crashes": {str(k): list(v) for k, v in sorted(crashes.items())}}
 
 
 def _probe(eval_dirs, n_boot: int, n_perm: int) -> dict:
-    trace_dirs, n_crashed, n_episodes = [], 0, 0
-    for d in map(Path, eval_dirs):
-        summary = json.loads((d / "eval.json").read_text())
-        trace_dirs += [d / t for t in summary["trace_dirs"]]
-        n_crashed += summary["n_crashed"]
-        n_episodes += summary["n_episodes"]
-    result = probe_results(build_dataset(trace_dirs), n_crashed, n_episodes, n_boot, n_perm)
+    summaries = [json.loads((Path(d) / "eval.json").read_text()) for d in eval_dirs]
+    for field in POOL_META:
+        values = {json.dumps(s[field]) for s in summaries}
+        if len(values) != 1:
+            raise ValueError(f"eval runs disagree on {field}: {sorted(values)}")
+    seeds = [s["seed"] for s in summaries]
+    if len(set(seeds)) != len(seeds):
+        raise ValueError(f"duplicate seed across eval runs: {seeds}")
+    trace_dirs = [Path(d) / t for d, s in zip(eval_dirs, summaries) for t in s["trace_dirs"]]
+    crashes = {s["seed"]: (s["n_crashed"], s["n_episodes"]) for s in summaries}
+    result = probe_results(build_dataset(trace_dirs), crashes, n_boot, n_perm)
+    result.update({field: summaries[0][field] for field in POOL_META})
+    result["seeds"] = seeds
     result["eval_dirs"] = [str(d) for d in eval_dirs]
     return result
 
