@@ -23,6 +23,7 @@ class TraceWriter:
                                      "ablation_mode", "actor_action", "actor_greedy",
                                      "feature_stats", "gsp_head_input")}
         self._learn = {k: [] for k in ("actor_step", "gsp_step", "gsp_attempt")}
+        self._reward = {k: [] for k in ("rew_step", "rew_robot", "env_reward", "shaping")}
 
     def record_act(self, step: int, robot: int, policy_id: int, actor_input: np.ndarray,
                    gsp_pred, gsp_slot, test_mode: bool, pred_noise, gsp_used,
@@ -51,11 +52,23 @@ class TraceWriter:
         self._learn["gsp_step"].append(int(gsp_step))
         self._learn["gsp_attempt"].append(int(gsp_attempt))
 
+    def record_reward(self, step: int, robot: int, env_reward: float, shaping: float):
+        """env_reward: environment reward + per-robot proximity penalty (reward_env_raw
+        component). shaping: every learner-side term added on top (final reward - env_reward)."""
+        self._reward["rew_step"].append(int(step))
+        self._reward["rew_robot"].append(int(robot))
+        self._reward["env_reward"].append(float(env_reward))
+        self._reward["shaping"].append(float(shaping))
+
     def close(self, weights_digest: str | None = None) -> str:
         arrays = {k: np.asarray(v, dtype=_ACT_DTYPES.get(k))
                   for k, v in self._act.items()}
         arrays["weights_digest"] = np.array(["" if weights_digest is None else weights_digest])
         arrays.update({k: np.asarray(v, dtype=np.int64) for k, v in self._learn.items()})
+        arrays.update({k: np.asarray(v, dtype=np.int64 if k in ("rew_step", "rew_robot")
+                                     else np.float64) for k, v in self._reward.items()})
+        arrays["rew_episode"] = np.full(len(self._reward["rew_step"]), self.episode,
+                                        dtype=np.int64)
         arrays["episode"] = np.full(len(self._act["step"]), self.episode, dtype=np.int64)
         arrays["learn_episode"] = np.full(len(self._learn["actor_step"]), self.episode,
                                           dtype=np.int64)

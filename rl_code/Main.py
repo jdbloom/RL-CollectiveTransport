@@ -2044,11 +2044,13 @@ try:
                     _actor_env_obs = _restore_splice.apply_early_fuse(_actor_env_obs, _restore_true)
                     _restore_slot = _restore_splice.slot_values(_restore_true)
 
+                    _env_raw_step = [0.0] * Utility.params['num_robots']
                     for i in range(Utility.params['num_robots']):
                         g_knowledge = g_knowledge_all[i]
                         prox_values = env_observations[i][7:]
                         prox_value = np.sum(prox_values)
                         rewards[i] += (-1)*prox_value
+                        _env_raw_step[i] = float(rewards[i][0])
                         # OBSTACLE-CONTACT shared penalty: on a contact step
                         # the SAME value is added to EVERY robot's individual
                         # reward — shared consequence is the whole mechanism
@@ -2225,6 +2227,9 @@ try:
                                                                     phi=sf_phi)
 
                         r.append(rewards[i][0])
+                        if _trace is not None:
+                            _trace.record_reward(time_steps, i, _env_raw_step[i],
+                                                 float(rewards[i][0]) - _env_raw_step[i])
 
                     # --- trajectory-target E2E delayed main-replay store (Bug C Option 1) ---
                     # In E2E mode the head trains ONLY from learn_DDQN_e2e's MSE, so the
@@ -2546,7 +2551,7 @@ try:
                                     time.time() - episode_start_time, robot_x_pos, robot_y_pos, robot_angle,
                                     robot_failures, com_X_poses=com_X_poses, com_Y_poses=com_Y_poses,
                                     gsp_target=gsp_target_per_robot, gsp_squared_error=gsp_squared_error,
-                                    gsp_obs=gsp_obs_per_robot)
+                                    gsp_obs=gsp_obs_per_robot, env_rewards_raw=_env_raw_step)
 
                     # Populate diagnostics pools from the live training loop.
                     # See docs/specs/2026-04-17-diagnostics-instrumentation.md.

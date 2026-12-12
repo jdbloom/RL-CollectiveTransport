@@ -134,6 +134,7 @@ class HDF5Logger:
     def _reset(self):
         """Clear buffers for a new episode."""
         self.reward = []
+        self.reward_env_raw = []
         self.epsilon = []
         self.termination = []
         self.loss = []
@@ -254,9 +255,18 @@ class HDF5Logger:
         run_times, robots_x_poses, robots_y_poses, robot_angles,
         robot_failure, com_X_poses=0, com_Y_poses=0,
         gsp_target=None, gsp_squared_error=None, gsp_obs=None,
+        env_rewards_raw=None,
     ):
-        """Accumulate one timestep of data. Same signature as data_logger.writerow."""
+        """Accumulate one timestep of data. Same signature as data_logger.writerow.
+
+        ``rewards`` is the per-robot reward the learner received (ARM-DEPENDENT: it
+        includes GSP_REWARD_COEF * gsp_reward shaping and any contact/goal rule terms).
+        ``env_rewards_raw`` is the per-robot environment reward + proximity penalty
+        only, identical for IC and GSP arms; see write_episode ``reward_env_raw``.
+        """
         self.reward.append(rewards)
+        if env_rewards_raw is not None:
+            self.reward_env_raw.append(env_rewards_raw)
         self.epsilon.append(epsilons)
         self.termination.append(terminations)
         self.loss.append(losses)
@@ -753,6 +763,20 @@ class HDF5Logger:
             grp.attrs["timesteps"] = timesteps
             grp.attrs["success"] = success
             grp.attrs["reward_per_robot"] = reward_per_robot
+            # reward_env_raw: per episode, the sum over steps of the mean over robots of
+            # (environment reward + per-robot proximity penalty -sum(prox sensors)).
+            # Excludes every learner-side term: GSP_REWARD_COEF * gsp_reward (or its
+            # random-noise control), the obstacle-contact penalty and the goal-entry
+            # bonus. Same formula for IC and GSP arms. The legacy `reward` dataset and
+            # `reward_per_robot` attr are arm-dependent (they include those terms).
+            # Written only when every step recorded env_rewards_raw (Main.py always does).
+            if self.reward_env_raw:
+                if len(self.reward_env_raw) != len(self.reward):
+                    raise RuntimeError(
+                        f"reward_env_raw recorded for {len(self.reward_env_raw)} of "
+                        f"{len(self.reward)} steps")
+                grp.attrs["reward_env_raw"] = float(
+                    np.sum(np.mean(np.array(self.reward_env_raw, dtype=np.float64), axis=1)))
             grp.attrs["gsp_reward_per_robot"] = gsp_per_robot
 
             # OBSTACLE-CONTACT rule attrs — present on every episode of an
