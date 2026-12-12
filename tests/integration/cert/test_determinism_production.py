@@ -12,6 +12,7 @@ pytestmark = pytest.mark.integration
 MAIN = Path(__file__).resolve().parents[3] / "rl_code" / "Main.py"
 TRACED = {"INSTRUMENT_TRACE": True}
 WALL_CLOCK = {"run_time"}
+ARGOS_PATCH = "argos/patches/argos3-chipmunk-poststep-insertion-order.patch"
 LEARN_KEYS = {"actor_step", "gsp_step", "gsp_attempt", "learn_episode"}
 
 
@@ -103,6 +104,7 @@ def _run_divergences(a, b, with_trace: bool) -> list[tuple[tuple, str]]:
 def _assert_identical(a, b, with_trace: bool):
     found = _run_divergences(a, b, with_trace)
     assert not found, (f"{len(found)} arrays diverge; earliest: {found[0][1]}\n"
+                       f"(is ARGoS built with {ARGOS_PATCH}?)\n"
                        + "\n".join(msg for _, msg in found))
 
 

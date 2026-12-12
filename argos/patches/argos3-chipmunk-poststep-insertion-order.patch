@@ -1,0 +1,59 @@
+--- a/src/plugins/simulator/physics_engines/dynamics2d/chipmunk-physics/src/cpSpaceStep.c
++++ b/src/plugins/simulator/physics_engines/dynamics2d/chipmunk-physics/src/cpSpaceStep.c
+@@ -31,8 +31,11 @@
+ 	cpPostStepFunc func;
+ 	void *obj;
+ 	void *data;
++	unsigned long seq;
+ } cpPostStepCallback;
+ 
++static unsigned long postStepSeq = 0;
++
+ static cpBool
+ postStepFuncSetEql(cpPostStepCallback *a, cpPostStepCallback *b){
+ 	return a->obj == b->obj;
+@@ -43,6 +46,7 @@
+ {
+ 	cpPostStepCallback *value = (cpPostStepCallback *)cpcalloc(1, sizeof(cpPostStepCallback));
+ 	(*value) = (*callback);
++	value->seq = postStepSeq++;
+ 	
+ 	return value;
+ }
+@@ -79,17 +83,35 @@
+ {
+ 	callback->func(space, callback->obj, callback->data);
+ 	cpfree(callback);
++}
++
++static void
++collectPostStep(cpPostStepCallback *callback, cpArray *arr)
++{
++	cpArrayPush(arr, callback);
++}
++
++static int
++postStepSeqCmp(const void *a, const void *b)
++{
++	unsigned long x = (*(cpPostStepCallback *const *)a)->seq, y = (*(cpPostStepCallback *const *)b)->seq;
++	return (x > y) - (x < y);
+ }
+ 
+ static void
+ cpSpaceRunPostStepCallbacks(cpSpace *space)
+ {
+ 	// Loop because post step callbacks may add more post step callbacks directly or indirectly.
++	// Run in insertion order, not hash (pointer) order, so results do not depend on heap addresses.
+ 	while(space->postStepCallbacks){
+ 		cpHashSet *callbacks = space->postStepCallbacks;
+ 		space->postStepCallbacks = NULL;
+ 		
+-		cpHashSetEach(callbacks, (cpHashSetIteratorFunc)cpSpacePostStepCallbackSetIter, space);
++		cpArray *ordered = cpArrayNew(0);
++		cpHashSetEach(callbacks, (cpHashSetIteratorFunc)collectPostStep, ordered);
++		qsort(ordered->arr, ordered->num, sizeof(void *), postStepSeqCmp);
++		for(int i=0; i<ordered->num; i++) cpSpacePostStepCallbackSetIter((cpPostStepCallback *)ordered->arr[i], space);
++		cpArrayFree(ordered);
+ 		cpHashSetFree(callbacks);
+ 	}
+ }

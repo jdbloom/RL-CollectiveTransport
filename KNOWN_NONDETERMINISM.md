@@ -11,18 +11,20 @@ and torch (CPU, CUDA, MPS) are always seeded. `DETERMINISM_ENABLED: true` adds
 `CUBLAS_WORKSPACE_CONFIG=:4096:8`. cuBLAS reads that variable when its handle is
 created on the first CUDA matmul, which happens after the call; this is untested on CUDA.
 
-## ARGoS physics: not bit-reproducible (macOS, arm64)
+## ARGoS dynamics2d: post-step callback order (fixed by patch)
 
-`tests/integration/cert/test_determinism_production.py` runs the production path
-(ARGoS + `Main.py`) twice with the same seed. The Python side is deterministic for
-identical inputs (`tests/test_agent/test_trace_forward_side_effects.py`,
-`tests/test_agent/test_determinism.py`), but ARGoS returns values that differ by
-1-2 float32 ULP between runs, in both the GSP-N and IC arms: payload `comY` and
-`cyl_angle` (raw object stats) from about step 14-75 of episode 0, while robot
-positions are still bit-identical. The noise reaches rewards and GSP labels, then
-learning, and from episode 1 the trajectories themselves. Root cause inside ARGoS
-(dynamics2d / loop functions) is not yet identified. Until it is, the same-seed and
-trace-on/off integration tests fail and name the earliest diverging array.
+Chipmunk (bundled in ARGoS dynamics2d) runs post-step callbacks by iterating a hash
+set keyed on the callback object's pointer (`cpSpaceStep.c`). Gripper lock/unlock
+uses these callbacks, so when several robots grip in the same tick the grip
+constraints are added in an order set by heap addresses. On macOS those addresses
+vary between runs with thread/core scheduling, and the solver's constraint order
+changes the payload state by 1-2 float32 ULP; the noise reaches rewards, GSP labels,
+learning and then trajectories.
+
+`argos/patches/argos3-chipmunk-poststep-insertion-order.patch` runs the callbacks in
+insertion order. ARGoS must be rebuilt and reinstalled with it on every machine;
+without it `tests/integration/cert/test_determinism_production.py` fails and names
+the earliest diverging array.
 
 ## DataLoader workers
 
