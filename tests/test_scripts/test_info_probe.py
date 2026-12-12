@@ -125,3 +125,17 @@ def test_verdict_non_finite_null_is_invalid():
 def test_verdict_needs_200_perms():
     with pytest.raises(ValueError):
         verdict(_res(0.1, 0.06, 0.14), NULL[:199], CONTROL_OK, crashes=OK_SEEDS)
+
+
+def test_verdict_empty_crashes_fails_loud():
+    with pytest.raises(ValueError, match="crashes"):
+        verdict(_res(0.10, 0.06, 0.14), NULL, CONTROL_OK, crashes={})
+
+
+@pytest.mark.parametrize("where", ["target", "control"])
+@pytest.mark.parametrize("field", ["delta", "ci_low", "ci_high"])
+def test_verdict_none_field_is_invalid(field, where):
+    target, control = _res(0.10, 0.06, 0.14), dict(CONTROL_OK)
+    (target if where == "target" else control)[field] = None
+    r = verdict(target, NULL, control, crashes=OK_SEEDS)
+    assert r["verdict"] == "INVALID" and f"non-finite {where}.{field}" in r["reasons"]

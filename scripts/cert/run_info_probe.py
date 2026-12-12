@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "rl_code"))
 
 from scripts.cert.info_probe import info_gain, permutation_null, verdict  # noqa: E402
 from scripts.cert.launch import launch  # noqa: E402
-from scripts.cert.probe_dataset import build_dataset  # noqa: E402
+from scripts.cert.probe_dataset import build_dataset, dump_strict_json  # noqa: E402
 
 ARM = "IC"
 IC_OVERRIDES = {"GSP": False, "INSTRUMENT_TRACE": True}
@@ -143,7 +143,7 @@ def main(argv=None):
     a = p.parse_args(argv)
 
     if a.cmd == "probe":
-        Path(a.out).write_text(json.dumps(_probe(a.eval, a.n_boot, a.n_perm), indent=2))
+        dump_strict_json(_probe(a.eval, a.n_boot, a.n_perm), a.out)
         return
     with open(a.config) as f:
         base = yaml.safe_load(f)
@@ -155,7 +155,7 @@ def main(argv=None):
         result = evaluate(out, base, a.seed, Path(a.model_dir), a.model_num, a.episodes,
                           a.episode_time)
     result["config"] = str(a.config)
-    (out / f"{a.cmd}.json").write_text(json.dumps(result, indent=2))
+    dump_strict_json(result, out / f"{a.cmd}.json")
 
 
 if __name__ == "__main__":

@@ -579,3 +579,29 @@ def test_cli_design_check_flag(tmp_path):
     main(["report", "--eval", *map(str, evals), "--n-boot", "1000", "--design-check", "off",
           "--out", str(out)])
     assert json.loads(out.read_text())["design"] == "NOT PRE-REGISTERED"
+
+
+def test_primary_fail_with_any_invalid_seed_is_plain_with_numbers():
+    v = verdict12(_three(_persist_fail(-0.187, 0.9789), _persist_fail(0.5, 0.9612),
+                         _final(_metrics(), n_crashed=2)))
+    assert v["verdict"] == "FAIL"
+    assert v["message"].startswith("FAIL: ") and "by construction" not in v["message"]
+    assert "2000: persistence R² 0.979 vs head R² -0.187" in v["message"]
+    assert "2001: persistence R² 0.961 vs head R² 0.500" in v["message"]
+    assert "2002: no valid point 290" in v["message"]
+
+
+def test_point_status_treats_null_as_non_finite():
+    m = _metrics()
+    m["head_minus_persist"]["ci_low"] = None
+    assert point_status(m, 0, 5)["status"] == "INVALID"
+
+
+def test_dump_strict_json_is_strict_with_null_for_non_finite(tmp_path):
+    from scripts.cert.probe_dataset import dump_strict_json
+    path = tmp_path / "o.json"
+    dump_strict_json({"a": float("nan"), "b": [float("inf"), 1.0], "c": np.float64("-inf"),
+                      "d": {"e": np.float32(2.0)}}, path)
+    text = path.read_text()
+    assert "NaN" not in text and "Infinity" not in text
+    assert json.loads(text) == {"a": None, "b": [None, 1.0], "c": None, "d": {"e": 2.0}}
