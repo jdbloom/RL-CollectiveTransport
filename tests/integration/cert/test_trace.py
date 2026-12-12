@@ -6,7 +6,11 @@ import yaml
 pytestmark = pytest.mark.integration
 
 ACT_KEYS = ("step", "robot", "episode", "policy_id", "actor_input", "gsp_pred",
-            "gsp_slot", "test_mode", "pred_noise")
+            "gsp_slot", "test_mode", "pred_noise", "gsp_used", "ablation_mode")
+
+
+def legacy_splice(x):
+    return np.degrees(x.astype(np.float32) / 10).astype(np.float32)
 LEARN_KEYS = ("actor_step", "gsp_step", "gsp_attempt", "learn_episode")
 
 
@@ -22,6 +26,38 @@ def test_trace_written_with_expected_keys(run_main):
     assert trace["actor_step"].shape == trace["gsp_step"].shape == trace["gsp_attempt"].shape
     assert trace["actor_step"].max() > 0
     assert "INSTRUMENT_TRACE ENGAGED path=" in result.log_text
+
+    assert np.unique(trace["policy_id"]).size == 1
+    assert (trace["ablation_mode"] == "none").all()
+    assert not trace["test_mode"].any()
+    slot = trace["gsp_slot"][0]
+    assert (trace["gsp_slot"] == slot).all() and tuple(slot) == (31, 32)
+
+    predicted = ~np.isnan(trace["gsp_pred"][:, 0])
+    assert (~predicted).sum() == 4 and (trace["step"][~predicted] == 1).all()
+    noisy = trace["gsp_pred"][predicted] + trace["pred_noise"][predicted]
+    np.testing.assert_allclose(trace["gsp_used"][predicted], noisy, atol=1e-7)
+    np.testing.assert_allclose(trace["actor_input"][predicted, slot[0]:slot[1]],
+                               legacy_splice(noisy), atol=1e-6)
+
+    noise = trace["pred_noise"][predicted]
+    assert (noise != 0).all()
+    assert abs(noise.std() - 0.1) < 0.01
+
+    head = trace["gsp_step"] >= 0
+    assert head.all()
+    assert (trace["gsp_attempt"][head] >= trace["gsp_step"][head]).all()
+
+
+def test_trace_records_post_ablation_value(run_main):
+    trace = run_main({"INSTRUMENT_TRACE": True, "GSP_EVAL_ABLATE_PRED": "zero"},
+                     episodes=1).trace
+    assert (trace["ablation_mode"] == "zero").all()
+    predicted = ~np.isnan(trace["gsp_pred"][:, 0])
+    assert (trace["pred_noise"][predicted] != 0).all()
+    assert (trace["gsp_used"] == 0).all()
+    slot = trace["gsp_slot"][0]
+    assert (trace["actor_input"][:, slot[0]:slot[1]] == 0).all()
 
 
 def test_trace_ic_arm_has_no_gsp_columns(run_main):

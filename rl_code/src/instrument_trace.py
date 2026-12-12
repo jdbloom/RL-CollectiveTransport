@@ -3,6 +3,7 @@ import os
 import numpy as np
 
 NO_SLOT = (-1, -1)
+_ACT_DTYPES = {"policy_id": np.int64, "ablation_mode": np.str_}
 
 
 class TraceWriter:
@@ -15,11 +16,13 @@ class TraceWriter:
 
     def _reset(self):
         self._act = {k: [] for k in ("step", "robot", "policy_id", "actor_input", "gsp_pred",
-                                     "gsp_slot", "test_mode", "pred_noise")}
+                                     "gsp_slot", "test_mode", "pred_noise", "gsp_used",
+                                     "ablation_mode")}
         self._learn = {k: [] for k in ("actor_step", "gsp_step", "gsp_attempt")}
 
     def record_act(self, step: int, robot: int, policy_id: int, actor_input: np.ndarray,
-                   gsp_pred, gsp_slot, test_mode: bool, pred_noise):
+                   gsp_pred, gsp_slot, test_mode: bool, pred_noise, gsp_used,
+                   ablation_mode: str):
         if step > self.max_steps:
             raise RuntimeError(
                 f"INSTRUMENT_TRACE: step {step} exceeds max_steps {self.max_steps}")
@@ -31,6 +34,8 @@ class TraceWriter:
         self._act["gsp_slot"].append(NO_SLOT if gsp_slot is None else (gsp_slot.start, gsp_slot.stop))
         self._act["test_mode"].append(bool(test_mode))
         self._act["pred_noise"].append(_vector(pred_noise))
+        self._act["gsp_used"].append(_vector(gsp_used))
+        self._act["ablation_mode"].append(str(ablation_mode))
 
     def record_learn(self, actor_step: int, gsp_step: int, gsp_attempt: int):
         self._learn["actor_step"].append(int(actor_step))
@@ -38,7 +43,7 @@ class TraceWriter:
         self._learn["gsp_attempt"].append(int(gsp_attempt))
 
     def close(self) -> str:
-        arrays = {k: np.asarray(v, dtype=np.int64 if k == "policy_id" else None)
+        arrays = {k: np.asarray(v, dtype=_ACT_DTYPES.get(k))
                   for k, v in self._act.items()}
         arrays.update({k: np.asarray(v, dtype=np.int64) for k, v in self._learn.items()})
         arrays["episode"] = np.full(len(self._act["step"]), self.episode, dtype=np.int64)

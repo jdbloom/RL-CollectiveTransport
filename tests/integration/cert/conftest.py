@@ -2,6 +2,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,6 +17,7 @@ BASE_GATE = PROJECT_ROOT / "cert" / "base_gate.yml"
 ARGOS_BIN = shutil.which("argos3")
 TEST_EPISODE_TIME = 400
 RUN_TIMEOUT_S = 1800
+ARGOS_EXIT_GRACE_S = 60
 
 ARGOS_ARGS = {
     "NUM_OBSTACLES": "--num_obstacles",
@@ -62,6 +64,23 @@ def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("", 0))
         return s.getsockname()[1]
+
+
+def _wait(main_proc, argos_proc, argos_log: Path):
+    deadline = time.monotonic() + RUN_TIMEOUT_S
+    argos_exit = None
+    while main_proc.poll() is None:
+        now = time.monotonic()
+        if now > deadline:
+            raise RuntimeError(f"Main.py did not finish within {RUN_TIMEOUT_S}s")
+        rc = argos_proc.poll()
+        if rc is not None:
+            argos_exit = now if argos_exit is None else argos_exit
+            if rc != 0 or now - argos_exit > ARGOS_EXIT_GRACE_S:
+                raise RuntimeError(
+                    f"ARGoS exited (rc={rc}) while Main.py was still running:\n"
+                    f"{argos_log.read_text()[-4000:]}")
+        time.sleep(0.5)
 
 
 def _load_trace(trace_dir: Path) -> dict:
@@ -128,7 +147,7 @@ def run_main(tmp_path):
                 [sys.executable, "-c", LAUNCH_MAIN, exp_name, str(py_log)] + main_args,
                 cwd=RL_CODE, stdout=main_out, stderr=subprocess.STDOUT)
             try:
-                main_proc.wait(timeout=RUN_TIMEOUT_S)
+                _wait(main_proc, argos_proc, run_dir / "argos_out.txt")
             finally:
                 for proc in (main_proc, argos_proc):
                     if proc.poll() is None:

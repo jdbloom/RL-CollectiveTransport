@@ -538,7 +538,12 @@ if _instrument_trace:
                 f"attention={model.attention_gsp})")
         _trace_gsp_attempts = CallCounter(model, 'learn_gsp')
     _trace_max_steps = config.get('INSTRUMENT_TRACE_MAX_STEPS')
-    _trace_max_steps = 4500 if _trace_max_steps is None else int(_trace_max_steps)
+    if _trace_max_steps is None:
+        _trace_max_steps = config.get('EPISODE_TIME')
+    if _trace_max_steps is None:
+        raise ValueError("INSTRUMENT_TRACE needs EPISODE_TIME (the ARGoS episode "
+                         "length) or INSTRUMENT_TRACE_MAX_STEPS in agent_config.yml")
+    _trace_max_steps = int(_trace_max_steps)
     _trace_path = os.path.join(recording_path, 'trace')
     _trace = TraceWriter(_trace_path, _trace_max_steps)
     log.info("INSTRUMENT_TRACE ENGAGED path=%s max_steps=%d", _trace_path, _trace_max_steps)
@@ -1062,8 +1067,11 @@ try:
                     robot_failures = []
 
                     # INSTRUMENT_TRACE: agent_states[i] is the exact array the
-                    # acting call below receives (per-robot or batched path).
+                    # acting call below receives (per-robot or batched path);
+                    # next_heading_gsp[i] is the (post-ablation) value it was
+                    # spliced from.
                     if _trace is not None:
+                        _trace_ablation_mode = 'none' if _in_stats_warmup else _gsp_eval_ablate_pred
                         for i in range(Utility.params['num_robots']):
                             _trace.record_act(
                                 time_steps, i, id(model.networks), agent_states[i],
@@ -1071,7 +1079,9 @@ try:
                                 slice(len(_actor_env_obs[i]), len(_actor_env_obs[i]) + _gsp_K)
                                 if config['GSP'] else None,
                                 test_mode,
-                                None if _trace_noise is None else _trace_noise[i])
+                                None if _trace_noise is None else _trace_noise[i],
+                                next_heading_gsp[i] if config['GSP'] else None,
+                                _trace_ablation_mode)
 
                     # #53-B: one stacked forward for all robots when the
                     # batched gate is on and no robot is failed this step
