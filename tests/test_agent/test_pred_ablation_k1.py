@@ -82,16 +82,26 @@ def test_noise_without_sigma_raises():
         _apply("noise")
 
 
-def test_frozen_mean_pools_history_and_current_over_robots():
+def test_frozen_mean_pools_history_only_over_steps_and_robots():
     out = _apply("frozen_mean")
-    expected = np.concatenate([HISTORY, PREDS[None].astype(np.float64)]).mean(axis=(0, 1))
-    np.testing.assert_allclose(out, np.broadcast_to(expected, (R, K)), rtol=1e-6)
+    np.testing.assert_allclose(out, np.full((R, K), HISTORY.mean()), rtol=1e-6)
     assert out.dtype == PREDS.dtype
 
 
-def test_frozen_mean_first_step_is_mean_of_current():
+def test_frozen_mean_ignores_live_step():
+    other = np.full((R, K), 1e6, dtype=np.float32)
+    np.testing.assert_array_equal(_apply("frozen_mean"), _apply("frozen_mean", preds=other))
+
+
+def test_frozen_mean_empty_history_is_zero():
     out = _apply("frozen_mean", history=np.zeros((0, R, K)))
-    np.testing.assert_allclose(out, np.full((R, K), PREDS.mean()), rtol=1e-6)
+    np.testing.assert_array_equal(out, np.zeros_like(PREDS))
+    assert out.dtype == PREDS.dtype
+
+
+def test_frozen_mean_without_history_raises():
+    with pytest.raises(ValueError, match="step_history"):
+        _apply("frozen_mean", history=None)
 
 
 def test_zero():
@@ -143,9 +153,11 @@ def test_validate_rejects_shuffle_and_unknown(mode):
         validate_ablation_config(mode, None)
 
 
-def test_applied_mode_flags_empty_time_shuffle():
+def test_applied_mode_flags_empty_history_modes():
     assert applied_mode("time_shuffle", np.zeros((0, R, K))) == "time_shuffle_empty"
     assert applied_mode("time_shuffle", HISTORY) == "time_shuffle"
+    assert applied_mode("frozen_mean", np.zeros((0, R, K))) == "frozen_mean_empty"
+    assert applied_mode("frozen_mean", HISTORY) == "frozen_mean"
     assert applied_mode("swap", np.zeros((0, R, K))) == "swap"
 
 

@@ -21,13 +21,13 @@ class TraceWriter:
         self._act = {k: [] for k in ("step", "robot", "policy_id", "actor_input", "gsp_pred",
                                      "gsp_slot", "test_mode", "pred_noise", "gsp_used",
                                      "ablation_mode", "actor_action", "actor_greedy",
-                                     "feature_stats")}
+                                     "feature_stats", "gsp_head_input")}
         self._learn = {k: [] for k in ("actor_step", "gsp_step", "gsp_attempt")}
 
     def record_act(self, step: int, robot: int, policy_id: int, actor_input: np.ndarray,
                    gsp_pred, gsp_slot, test_mode: bool, pred_noise, gsp_used,
                    ablation_mode: str, actor_action=None, actor_greedy=None,
-                   feature_stats=None):
+                   feature_stats=None, gsp_head_input=None):
         if step > self.max_steps:
             raise RuntimeError(
                 f"INSTRUMENT_TRACE: step {step} exceeds max_steps {self.max_steps}")
@@ -44,6 +44,7 @@ class TraceWriter:
         self._act["actor_action"].append(NO_ACTION if actor_action is None else int(actor_action))
         self._act["actor_greedy"].append(NO_ACTION if actor_greedy is None else int(actor_greedy))
         self._act["feature_stats"].append(_vector(feature_stats))
+        self._act["gsp_head_input"].append(_vector(gsp_head_input))
 
     def record_learn(self, actor_step: int, gsp_step: int, gsp_attempt: int):
         self._learn["actor_step"].append(int(actor_step))

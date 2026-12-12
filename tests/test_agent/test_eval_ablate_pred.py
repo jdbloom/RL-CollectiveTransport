@@ -95,25 +95,34 @@ class TestZero:
 
 class TestFrozenMean:
     def test_frozen_mean_accumulates_across_episode(self):
-        """Every step returns the mean of ALL predictions seen so far (pooled over robots)."""
+        """Each step returns the mean of all EARLIER predictions (pooled over robots);
+        the first step has no history and returns zeros."""
         hist = PredHistory(2, 2)
         rng = np.random.default_rng(0)
         steps = [np.array([[2.0, 4.0], [4.0, 8.0]], dtype=np.float32),
-                 np.array([[6.0, 12.0], [8.0, 16.0]], dtype=np.float32)]
+                 np.array([[6.0, 12.0], [8.0, 16.0]], dtype=np.float32),
+                 np.array([[9.0, 9.0], [9.0, 9.0]], dtype=np.float32)]
         outs = []
         for p in steps:
             outs.append(apply_pred_ablation('frozen_mean', p, rng, hist.array))
             hist.append(p)
-        np.testing.assert_allclose(outs[0], [[3.0, 6.0], [3.0, 6.0]])
-        np.testing.assert_allclose(outs[1], [[5.0, 10.0], [5.0, 10.0]])
+        np.testing.assert_array_equal(outs[0], np.zeros((2, 2)))
+        np.testing.assert_allclose(outs[1], [[3.0, 6.0], [3.0, 6.0]])
+        np.testing.assert_allclose(outs[2], [[5.0, 10.0], [5.0, 10.0]])
 
-    def test_fresh_history_starts_fresh(self):
-        """A fresh PredHistory (per-episode reset) does not carry old samples."""
+    def test_history_carries_over_within_episode_and_fresh_history_starts_empty(self):
+        """Within an episode the earlier sample sets the mean; a fresh PredHistory
+        (per-episode reset) carries nothing from the previous episode."""
+        live = np.array([[5.0]], dtype=np.float32)
+        rng = np.random.default_rng(0)
         hist = PredHistory(1, 1)
         hist.append(np.array([[100.0]]))
-        out = apply_pred_ablation('frozen_mean', np.array([[5.0]], dtype=np.float32),
-                                  np.random.default_rng(0), PredHistory(1, 1).array)
-        np.testing.assert_allclose(out, [[5.0]])
+        np.testing.assert_allclose(
+            apply_pred_ablation('frozen_mean', live, rng, hist.array), [[100.0]])
+        fresh = PredHistory(1, 1)
+        assert fresh.array.shape == (0, 1, 1)
+        np.testing.assert_array_equal(
+            apply_pred_ablation('frozen_mean', live, rng, fresh.array), [[0.0]])
 
 
 class TestUnknownMode:

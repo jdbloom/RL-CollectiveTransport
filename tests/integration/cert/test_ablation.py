@@ -50,6 +50,21 @@ def test_ablation_reaches_actor(run_main):
             assert (spliced[rows] != legacy_splice(pred[rows])).all()
     assert distinct_steps > 50
 
+    head = te["gsp_head_input"]
+    assert head.shape[1] == 6
+    n_robots = np.unique(te["robot"]).size
+    prev_rows = None
+    for _, step, rows in _steps(te):
+        if step == 2:
+            assert (head[rows][:, [1, 3, 5]] == 0).all()
+        if step >= 3:
+            prev_raw = pred[prev_rows]
+            for a, row in enumerate(rows):
+                np.testing.assert_array_equal(
+                    head[row, [1, 3, 5]],
+                    [prev_raw[a], prev_raw[(a - 1) % n_robots], prev_raw[(a + 1) % n_robots]])
+        prev_rows = rows
+
 
 def test_time_shuffle_reaches_actor(run_main):
     te = _eval(run_main, "time_shuffle")

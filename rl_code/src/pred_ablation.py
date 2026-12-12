@@ -5,14 +5,19 @@ all robots' predictions, before it is spliced into each robot's actor state:
 
     none          identity (the SAME object; the default path stays bit-exact)
     zero          all zeros
-    frozen_mean   mean of every prediction this episode (all earlier steps in
-                  ``step_history`` plus the current step, pooled over robots),
-                  broadcast to every robot
+    frozen_mean   mean of every EARLIER prediction this episode (``step_history``
+                  pooled over steps and robots; the live step is excluded),
+                  broadcast to every robot; with no earlier step it is zeros
+                  (``applied_mode`` reports 'frozen_mean_empty')
     swap          a random derangement across robots: every robot receives
                   another robot's same-step prediction (needs R >= 2)
     time_shuffle  each robot receives its OWN prediction from a uniformly drawn
                   earlier step of this episode; with no earlier step it
                   receives zeros (``applied_mode`` reports 'time_shuffle_empty')
+
+Only the actor's GSP input slot receives the ablated value; Main.py keeps the
+un-ablated prediction for the head's prev-prediction input and neighbour
+messages.
     noise         prediction + N(0, GSP_EVAL_ABLATE_NOISE_STD)
 
 'shuffle' (a permutation of the K dims) was an identity no-op at K=1 and is
@@ -25,7 +30,7 @@ import numpy as np
 
 MODES = ("none", "zero", "frozen_mean", "swap", "time_shuffle", "noise")
 NOISE_STD_KEY = "GSP_EVAL_ABLATE_NOISE_STD"
-TIME_SHUFFLE_EMPTY = "time_shuffle_empty"
+HISTORY_MODES = ("frozen_mean", "time_shuffle")
 
 
 def validate_ablation_config(mode: str, noise_std) -> None:
@@ -45,8 +50,8 @@ def validate_ablation_config(mode: str, noise_std) -> None:
 
 
 def applied_mode(mode: str, step_history) -> str:
-    if mode == "time_shuffle" and len(step_history) == 0:
-        return TIME_SHUFFLE_EMPTY
+    if mode in HISTORY_MODES and len(step_history) == 0:
+        return f"{mode}_empty"
     return mode
 
 
@@ -69,12 +74,11 @@ def apply_pred_ablation(mode: str, preds: np.ndarray, rng, step_history,
         return preds[perm].copy()
     if step_history is None:
         raise ValueError(f"mode {mode!r} requires step_history (T, R, K).")
-    if mode == "frozen_mean":
-        pooled = np.concatenate([np.asarray(step_history, dtype=np.float64),
-                                 preds[None].astype(np.float64)])
-        return np.broadcast_to(pooled.mean(axis=(0, 1)), preds.shape).astype(preds.dtype)
     if len(step_history) == 0:
         return np.zeros_like(preds)
+    if mode == "frozen_mean":
+        mean = np.asarray(step_history, dtype=np.float64).mean(axis=(0, 1))
+        return np.broadcast_to(mean, preds.shape).astype(preds.dtype)
     steps = rng.integers(0, len(step_history), size=n_robots)
     return np.asarray(step_history)[steps, np.arange(n_robots)].astype(preds.dtype)
 

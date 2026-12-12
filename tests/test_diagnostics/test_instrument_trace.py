@@ -79,7 +79,18 @@ def test_optional_act_fields_default_to_empty(tmp_path):
     np.testing.assert_array_equal(ep0["actor_action"], [-1, 4])
     np.testing.assert_array_equal(ep0["actor_greedy"], [-1, 5])
     assert ep0["feature_stats"].shape == (2, 0)
+    assert ep0["gsp_head_input"].shape == (2, 0)
     assert ep0["weights_digest"].tolist() == [""]
+
+
+def test_gsp_head_input_recorded(tmp_path):
+    writer = TraceWriter(str(tmp_path), max_steps=10)
+    head = np.array([0.1, 0.2, 0.3])
+    writer.record_act(1, 0, 7, np.zeros(3), None, None, True, None, None, "none",
+                      gsp_head_input=head)
+    head[:] = 9
+    ep0 = np.load(writer.close())
+    np.testing.assert_array_equal(ep0["gsp_head_input"], [[0.1, 0.2, 0.3]])
 
 
 def test_feature_stats_and_digest_recorded(tmp_path):

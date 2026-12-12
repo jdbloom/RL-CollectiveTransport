@@ -700,10 +700,10 @@ log.info(_goal_rule.startup_line())
 # array of all robots' predictions (_ablate_step) before it is spliced into
 # any actor state; 'none' (default) never calls it → training stays bit-exact.
 # _pred_history holds this episode's un-ablated predictions (frozen_mean,
-# time_shuffle) and is rebuilt at every episode boundary. Only the head→actor
-# splice is ablated: old_heading_gsp (the prev_gsp the head and its neighbor
-# messages read next step) is copied from the ablated next_heading_gsp, as
-# before (audit C-47).
+# time_shuffle) and is rebuilt at every episode boundary. The ablation changes
+# ONLY the actor's GSP input slot (next_heading_gsp): _raw_heading_gsp keeps
+# the un-ablated prediction, and old_heading_gsp (the head's prev_gsp input and
+# the neighbour messages next step) is copied from it (audit C-47).
 _gsp_eval_ablate_pred = str(config.get('GSP_EVAL_ABLATE_PRED', 'none'))
 _gsp_eval_ablate_noise_std = config.get(NOISE_STD_KEY)
 validate_ablation_config(_gsp_eval_ablate_pred, _gsp_eval_ablate_noise_std)
@@ -873,6 +873,7 @@ try:
                 _gsp_K = getattr(_model_for_gsp_k, 'gsp_network_output', 1) if config.get('GSP') else 1
             next_heading_gsp = np.zeros((Utility.params['num_robots'], _gsp_K))
             old_heading_gsp = np.zeros((Utility.params['num_robots'], _gsp_K))
+            _raw_heading_gsp = np.zeros((Utility.params['num_robots'], _gsp_K))
             # INSTRUMENT_TRACE: per-robot head output / noise behind the
             # prediction currently spliced into agent_states; NaN until the
             # first prediction of the episode.
@@ -882,6 +883,12 @@ try:
             else:
                 _trace_pred = None
                 _trace_noise = None
+            # INSTRUMENT_TRACE: the per-robot GSP head input behind gsp_pred
+            # (GSP-N / GSP-B only, where the head input is per robot).
+            _trace_head_input = (
+                np.full((Utility.params['num_robots'], model.gsp_network_input), np.nan)
+                if _trace is not None and config['GSP']
+                and (model.gsp_neighbors or model.gsp_broadcast) else None)
             # [ACTCOND] per-robot (N, K) per-action forecast stash, written at
             # the GSP-predict site and consumed at the NEXT act site (the act
             # site runs before the predict site within a loop iteration, so
@@ -896,6 +903,9 @@ try:
                 )
                 if _actcond else None
             )
+            # [ACTCOND] un-ablated copy of the stash; the chosen row feeds
+            # _raw_heading_gsp (head prev_gsp / neighbour messages).
+            _actcond_raw_preds = _actcond_preds.copy() if _actcond else None
             # [ACTCOND] FIX 1: per-robot index of the most recently REALIZED
             # action (init 0, updated at the act site). The eval-ablation
             # fold-stream reads the forecast row at this index — one
@@ -1174,6 +1184,7 @@ try:
                             actions.append(action_num)
                             if not model.failed:
                                 next_heading_gsp[i] = _actcond_preds[i][action_num]
+                                _raw_heading_gsp[i] = _actcond_raw_preds[i][action_num]
                                 agent_states[i] = model.make_agent_state(
                                     _actor_env_obs[i],
                                     heading_gsp=next_heading_gsp[i])
@@ -1234,7 +1245,9 @@ try:
                                 actor_action=actions[i],
                                 actor_greedy=model.DQN_DDQN_choose_action(
                                     agent_states[i], model.networks),
-                                feature_stats=_trace_stats)
+                                feature_stats=_trace_stats,
+                                gsp_head_input=None if _trace_head_input is None
+                                else _trace_head_input[i])
 
                     old_failures = failures[:]
                     # Take Step
@@ -1432,7 +1445,7 @@ try:
 
                     old_agent_prox_flags = list(agent_prox_flags)
                     neighbors_old_heading_gsp = old_heading_gsp.copy()
-                    old_heading_gsp = next_heading_gsp.copy()
+                    old_heading_gsp = _raw_heading_gsp.copy()
 
                     new_agent_states = []
                     force_mags = []
@@ -1613,6 +1626,7 @@ try:
                                                 f"shape {_p_rows.shape}, expected "
                                                 f"({_actcond_n}, {_gsp_K}).")
                                         _actcond_preds[i] = _p_rows
+                                    _actcond_raw_preds = _actcond_preds.copy()
                                     if _gsp_eval_ablate_pred != 'none' and not _in_stats_warmup:
                                         # Ablate ONCE per step over the (R, K)
                                         # realized-action rows (each robot's
@@ -1669,6 +1683,8 @@ try:
                             # enforced at startup).
                             _trace_clean_gsp = (model.choose_agent_gsp(_gsp_head_args, True)
                                                 if _trace is not None else None)
+                            if _trace_head_input is not None:
+                                _trace_head_input[:] = np.asarray(_gsp_head_args, dtype=np.float64)
                             for i in range(Utility.params['num_robots']):
                                 if _actcond:
                                     # [ACTCOND] next_heading_gsp is set at the
@@ -1693,6 +1709,8 @@ try:
                         # consumes it. Deferred during the feature-stats warm-up
                         # burn-in (stats must reflect the true prediction stream).
                         # The actcond path ablates its forecast stack above.
+                        if not _actcond:
+                            _raw_heading_gsp[:] = next_heading_gsp
                         if _gsp_eval_ablate_pred != 'none' and not _in_stats_warmup and not _actcond:
                             next_heading_gsp[:], _pred_ablation_applied = _ablate_step(
                                 next_heading_gsp.copy())
