@@ -138,11 +138,19 @@ def test_determinism_enabled_true_flag():
     assert agent.determinism_enabled is True
 
 
-def test_apply_determinism_noop_when_disabled():
-    """apply_determinism_settings(seed, enabled=False) must be a no-op."""
-    # Just verify it doesn't raise and returns None
-    result = apply_determinism_settings(42, enabled=False)
-    assert result is None
+def _draws():
+    return (random.random(), float(np.random.rand()), float(torch.rand(1)))
+
+
+def test_apply_determinism_seeds_when_disabled():
+    """DETERMINISM_ENABLED only gates the deterministic-kernel settings; a
+    seeded run is always seeded (audit C-38)."""
+    apply_determinism_settings(42, enabled=False)
+    first = _draws()
+    apply_determinism_settings(42, enabled=False)
+    assert _draws() == first
+    apply_determinism_settings(43, enabled=False)
+    assert _draws() != first
 
 
 def test_determinism_bit_exact_same_seed():

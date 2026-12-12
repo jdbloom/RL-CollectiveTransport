@@ -1,60 +1,4 @@
 from urllib.parse import uses_relative
-
-# -----------------------------------------------------------------------
-# DETERMINISM EARLY-INIT — must happen before any torch / numpy import.
-#
-# We need to know whether DETERMINISM_ENABLED=true is set in the YAML
-# config.  The config path is argv[1] (the recording_path argument).
-# We do a minimal YAML parse here using only the stdlib so we can set
-# the CUBLAS workspace env var before torch initialises its CUDA backend.
-# CUBLAS_WORKSPACE_CONFIG is read once at CUDA init time; setting it
-# after "import torch" has no effect.  On MPS/CPU this is a no-op.
-# -----------------------------------------------------------------------
-import os as _os
-import sys as _sys
-
-
-def _early_read_determinism():
-    """Read DETERMINISM_ENABLED and SEED from agent_config.yml via argv.
-
-    Returns (enabled: bool, seed: int).  Falls back to (False, 42) on any
-    error (missing arg, missing file, parse failure) so the normal startup
-    error path still handles them with proper logging.
-    """
-    try:
-        import yaml as _yaml
-        _recording_arg = None
-        for _a in _sys.argv[1:]:
-            if not _a.startswith("-"):
-                _recording_arg = _a
-                break
-        if _recording_arg is None:
-            return False, 42
-        _here = _os.path.dirname(_os.path.realpath(__file__))
-        _cfg_path = _os.path.join(_here, _recording_arg, "agent_config.yml")
-        with open(_cfg_path, "r") as _f:
-            _cfg = _yaml.safe_load(_f)
-        _enabled = bool(_cfg.get("DETERMINISM_ENABLED", False))
-        _seed = int(_cfg.get("SEED", 42))
-        return _enabled, _seed
-    except Exception:
-        return False, 42
-
-
-_det_enabled, _det_seed = _early_read_determinism()
-
-if _det_enabled:
-    # Must be set before torch is imported — CUDA reads this once at init.
-    _os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
-    # Reduce OpenMP threads to 1 before any BLAS library is loaded.
-    _os.environ["OMP_NUM_THREADS"] = "1"
-
-# Clean up temporary names so they don't leak into module namespace.
-del _os, _sys, _early_read_determinism
-# -----------------------------------------------------------------------
-# End determinism early-init.
-# -----------------------------------------------------------------------
-
 #import python_code.Agent as Agent
 import src.agent as Agent
 from src.env import calculate_gsp_reward, ZMQ_Utility, angle_normalize_signed_deg
@@ -121,15 +65,10 @@ config_path = os.path.join(recording_path, 'agent_config.yml')
 with open(config_path, 'r') as file:
     config = yaml.safe_load(file)
 
-# Apply determinism settings now that all imports are complete and config is
-# loaded.  The CUBLAS_WORKSPACE_CONFIG and OMP_NUM_THREADS env vars were set
-# at the very top of this file (before any torch import) when DETERMINISM_ENABLED
-# was detected via the early-init block.  This call seeds all RNGs and activates
-# torch.use_deterministic_algorithms(True) + torch.set_num_threads(1).
-apply_determinism_settings(
-    seed=int(config.get("SEED", 42)),
-    enabled=bool(config.get("DETERMINISM_ENABLED", False)),
-)
+if config.get('SEED') is None:
+    raise ValueError(f"{config_path}: SEED is required; Python/NumPy/torch RNGs are seeded from it")
+seed = int(config['SEED'])
+apply_determinism_settings(seed=seed, enabled=bool(config.get('DETERMINISM_ENABLED', False)))
 
 if args.model_path is not None:
     model_file_path = os.path.join(containing_folder, args.model_path)
@@ -248,7 +187,7 @@ _restore_splice = RestoreSplice(
     gsp_enabled=bool(config['GSP']),
     share_prox_values=bool(args.share_prox_values),
     train_mode=train_mode,
-    seed=int(config.get('SEED', 0)),
+    seed=seed,
 )
 log.info("RESTORE_SPLICE: %s", _restore_splice.describe())
 # late_splice widens the actor input by the appended restore slot — the same
@@ -740,7 +679,7 @@ log.info(_goal_rule.startup_line())
 # See docs/research/2026-07-04-gsp-actor-usage-instrumentation-prereg.md (M2).
 _gsp_eval_ablate_pred = str(config.get('GSP_EVAL_ABLATE_PRED', 'none'))
 log.info("GSP_EVAL_ABLATE_PRED = %s", _gsp_eval_ablate_pred)
-_pred_ablation_rng = np.random.default_rng(int(config.get('SEED', 0)))
+_pred_ablation_rng = np.random.default_rng(seed)
 # Per-episode running-mean accumulator for the 'frozen_mean' mode. Reconstructed
 # at each episode boundary (see episode-init block) so the mean never bleeds
 # across episodes. Initialized here for module scope; reset per episode below.
