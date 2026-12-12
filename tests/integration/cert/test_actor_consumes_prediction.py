@@ -1,3 +1,5 @@
+import re
+
 import pytest
 
 pytestmark = pytest.mark.integration
@@ -10,7 +12,12 @@ def test_ic_input_has_no_gsp_slot(run_main):
 
 
 def test_engaged_line_per_arm(run_main):
-    gsp = run_main({}, episodes=1).log_text
+    res = run_main({"INSTRUMENT_TRACE": True}, episodes=1)
+    gsp = res.log_text
+    m = re.search(r"GSP ENGAGED arm=GSP-N slot=\[(\d+),(\d+)\)", gsp)
+    assert m
+    traced = {tuple(r) for r in res.trace["gsp_slot"].tolist()}
+    assert traced == {(int(m.group(1)), int(m.group(2)))}
     ic = run_main({"GSP": False}, episodes=1).log_text
     assert "GSP ENGAGED arm=GSP-N slot=" in gsp
     assert "GSP DISENGAGED" not in gsp

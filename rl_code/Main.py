@@ -9,6 +9,7 @@ from src.obs_delay import ObsDelayBuffer
 from src.obs_mask import ObsMask
 from src.restore_splice import RestoreSplice
 from src.contact_rule import ContactRule
+from src.actor_layout import actor_input_layout
 from src.goal_rule import GoalBonusRule
 from src.zmq_diagnostics import DiagnosticSocket
 from src.diagnostics import ExperimentLogger
@@ -252,27 +253,15 @@ else:
             model.load_gsp_head_snapshot(args.best_gsp_ckpt)
 
 
-# GSP arm identity, logged once where the actor input layout is fixed. The arm
-# comes from the real config flags; an unrecognised GSP combination raises
-# instead of defaulting to a name.
-if not config['GSP']:
-    log.info("GSP DISENGAGED arm=IC actor_input_width=%d", num_obs)
+# GSP arm identity, logged once where the actor input layout is fixed.
+_arm_m = models[0] if args.independent_learning else model
+_arm, _arm_slot = actor_input_layout(
+    config, num_obs, getattr(_arm_m, 'gsp_network_output', None),
+    getattr(_arm_m, 'gsp_actor_latent_primary', False))
+if _arm_slot is None:
+    log.info("GSP DISENGAGED arm=%s actor_input_width=%d", _arm, num_obs)
 else:
-    _arm_m = models[0] if args.independent_learning else model
-    if config['NEIGHBORS'] and not config.get('BROADCAST', False):
-        _gsp_arm = 'GSP-N'
-    elif config.get('BROADCAST', False):
-        _gsp_arm = 'GSP-B'
-    else:
-        raise ValueError("GSP is on but neither NEIGHBORS nor BROADCAST is set; "
-                         "cannot name the GSP arm")
-    if config.get('GSP_JEPA_ENABLED', False):
-        _arm_k = int(config['GSP_ENCODER_DIM'])
-    else:
-        _arm_k = int(_arm_m.gsp_network_output)
-    _arm_start = 0 if getattr(_arm_m, 'gsp_actor_latent_primary', False) else num_obs
-    log.info("GSP ENGAGED arm=%s slot=[%d,%d)", _gsp_arm, _arm_start, _arm_start + _arm_k)
-
+    log.info("GSP ENGAGED arm=%s slot=[%d,%d)", _arm, *_arm_slot)
 
 # Send acknowledgment
 socket.send(b"ok")
