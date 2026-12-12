@@ -7,6 +7,8 @@ NO_SLOT = (-1, -1)
 _ACT_DTYPES = {"policy_id": np.int64, "ablation_mode": np.str_,
                "actor_action": np.int64, "actor_greedy": np.int64}
 NO_ACTION = -1
+ENV_KEYS = ("env_step", "obj_heading", "prox_filtered", "prox_raw", "angle_to_cyl",
+            "robot_xy", "obj_xy", "force_stat")
 
 
 class TraceWriter:
@@ -26,6 +28,8 @@ class TraceWriter:
                                         "gsp_head_digest")}
         self._reward = {k: [] for k in ("rew_step", "rew_robot", "env_reward", "shaping",
                                        "gsp_reward")}
+        self._env = {k: [] for k in ENV_KEYS}
+        self._store = {k: [] for k in ("store_step", "store_input", "store_label")}
 
     def record_act(self, step: int, robot: int, policy_id: int, actor_input: np.ndarray,
                    gsp_pred, gsp_slot, test_mode: bool, pred_noise, gsp_used,
@@ -48,6 +52,24 @@ class TraceWriter:
         self._act["actor_greedy"].append(NO_ACTION if actor_greedy is None else int(actor_greedy))
         self._act["feature_stats"].append(_vector(feature_stats))
         self._act["gsp_head_input"].append(_vector(gsp_head_input))
+
+    def record_env(self, step: int, obj_heading: float, prox_filtered, prox_raw,
+                   angle_to_cyl, robot_xy, obj_xy, force_stat):
+        """Post-step environment state at observation index `step` (0 = episode start)."""
+        if step > self.max_steps:
+            raise RuntimeError(
+                f"INSTRUMENT_TRACE: step {step} exceeds max_steps {self.max_steps}")
+        row = (int(step), float(obj_heading), prox_filtered, prox_raw, angle_to_cyl,
+               robot_xy, obj_xy, force_stat)
+        for key, value in zip(ENV_KEYS, row):
+            self._env[key].append(value if key in ("env_step", "obj_heading")
+                                  else np.array(value, dtype=np.float64, copy=True))
+
+    def record_gsp_store(self, step: int, state, label):
+        """One (input, label) pair exactly as written to the GSP replay."""
+        self._store["store_step"].append(int(step))
+        self._store["store_input"].append(np.array(state, copy=True))
+        self._store["store_label"].append(np.array(label, copy=True).ravel())
 
     def record_learn(self, actor_step: int, gsp_step: int, gsp_attempt: int,
                      gsp_head_digest: str = ""):
@@ -74,6 +96,13 @@ class TraceWriter:
                        for k, v in self._learn.items()})
         arrays.update({k: np.asarray(v, dtype=np.int64 if k in ("rew_step", "rew_robot")
                                      else np.float64) for k, v in self._reward.items()})
+        arrays.update({k: np.asarray(v, dtype=np.int64 if k == "env_step" else np.float64)
+                       for k, v in self._env.items()})
+        arrays.update({k: np.asarray(v, dtype=np.int64 if k == "store_step" else None)
+                       for k, v in self._store.items()})
+        arrays["env_episode"] = np.full(len(self._env["env_step"]), self.episode, dtype=np.int64)
+        arrays["store_episode"] = np.full(len(self._store["store_step"]), self.episode,
+                                          dtype=np.int64)
         arrays["rew_episode"] = np.full(len(self._reward["rew_step"]), self.episode,
                                         dtype=np.int64)
         arrays["episode"] = np.full(len(self._act["step"]), self.episode, dtype=np.int64)

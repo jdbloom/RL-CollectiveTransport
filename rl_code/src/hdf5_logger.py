@@ -84,6 +84,7 @@ class HDF5Logger:
         rl_ct_branch: Optional[str] = None,
         gsp_rl_branch: Optional[str] = None,
         count_episodes: bool = True,
+        pred_target_shift: int = 0,
     ):
         """
         Args:
@@ -107,7 +108,17 @@ class HDF5Logger:
                 the write_episode() hook. Set False for test/eval rollouts so
                 the public counter reflects TRAINING episodes only. Default
                 True preserves backward compatibility for existing callers.
+            pred_target_shift: Rows by which the logged prediction leads the
+                label it predicts. Main.py logs the fresh prediction for
+                Δθ(t→t+1) on the same row as the label Δθ(t-1→t), so it
+                passes 1; the corr attrs pair prediction row r with label
+                row r + shift.
         """
+        if isinstance(pred_target_shift, bool) or not isinstance(pred_target_shift, int) \
+                or pred_target_shift < 0:
+            raise ValueError(
+                f"pred_target_shift must be a non-negative int, got {pred_target_shift!r}")
+        self._pred_target_shift = pred_target_shift
         self.hdf5_path = hdf5_path
         self._count_episodes = bool(count_episodes)
         os.makedirs(os.path.dirname(hdf5_path), exist_ok=True)
@@ -864,10 +875,14 @@ class HDF5Logger:
                     # clipped to [-1, 1], so 1e-12 is well below any physical variation.
                     STD_TOL = 1e-12
                     grp.attrs["gsp_output_std"] = pred_std
-                    if pred_arr.size > 1 and pred_std > STD_TOL and target_std > STD_TOL:
-                        mask = np.isfinite(pred_arr) & np.isfinite(target_arr)
+                    _shift = self._pred_target_shift
+                    _n_steps = len(self.gsp_target)
+                    pred_pair = pred_arr.reshape(_n_steps, -1)[:max(_n_steps - _shift, 0)].ravel()
+                    target_pair = target_arr.reshape(_n_steps, -1)[_shift:].ravel()
+                    if pred_pair.size > 1 and pred_std > STD_TOL and target_std > STD_TOL:
+                        mask = np.isfinite(pred_pair) & np.isfinite(target_pair)
                         if mask.sum() > 1:
-                            corr = float(np.corrcoef(pred_arr[mask], target_arr[mask])[0, 1])
+                            corr = float(np.corrcoef(pred_pair[mask], target_pair[mask])[0, 1])
                         else:
                             corr = float("nan")
                     else:

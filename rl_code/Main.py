@@ -142,6 +142,9 @@ hdf5_writer = HDF5Logger(
     rl_ct_branch=config.get("RL_CT_BRANCH"),
     gsp_rl_branch=config.get("GSP_RL_BRANCH"),
     count_episodes=train_mode,  # public counter reflects TRAINING episodes only
+    # gsp_heading row t is the fresh prediction for the label on row t+1, except
+    # under GSP_ACTION_CONDITIONED, whose column holds the act-site (consumed) row.
+    pred_target_shift=0 if bool(config.get('GSP_ACTION_CONDITIONED', False)) else 1,
 )
 
 # Per-episode diagnostics (FAU / weight norms / effective rank / Q-gap / pred
@@ -638,6 +641,34 @@ def _trace_record_learn():
         else checkpoint_digest({'actor': model.gsp_networks['actor'].state_dict()}))
 
 
+def _trace_env_pre(env_observations):
+    return ([np.array(o[7:31], dtype=np.float64) for o in env_observations],
+            [float(o[5]) for o in env_observations])
+
+
+def _trace_record_env(step, pre, obj_stats, prox_flags, robot_stats, stats):
+    _trace.record_env(step, obj_stats[5], prox_flags, pre[0], pre[1],
+                      [(r[0], r[1]) for r in robot_stats], (obj_stats[0], obj_stats[1]),
+                      [(st[0], st[2], st[3]) for st in stats])
+
+
+def _trace_gsp_store_hook():
+    original = model.store_gsp_transition
+    replay = model.gsp_networks['replay']
+
+    def store(s, a, r, s_, d):
+        original(s, a, r, s_, d)
+        slot = (replay.mem_ctr - 1) % replay.mem_size
+        _trace.record_gsp_store(time_steps, replay.state_memory[slot],
+                                replay.action_memory[slot])
+
+    model.store_gsp_transition = store
+
+
+if _instrument_trace and config['GSP']:
+    _trace_gsp_store_hook()
+
+
 def _trace_weights_digest():
     return _weights_digest(model)
 
@@ -1069,6 +1100,7 @@ try:
             else:
                 running_reward = 0
         
+            _trace_pre = _trace_env_pre(env_observations) if _trace is not None else None
             for i in range(Utility.params['num_robots']):
                 if failures[i][0]:
                     agent_prox_flags.append(0)
@@ -1080,6 +1112,8 @@ try:
                         env_observations[i][7+filtered_indeces[j]] = 0.0
                     prox_value = np.sum(prox_values)
                     agent_prox_flags.append(prox_value/float(len(filtered_indeces)))
+            if _trace is not None:
+                _trace_record_env(0, _trace_pre, obj_stats, agent_prox_flags, robot_stats, stats)
         
             #Define Global Knowledge: [positions, velocities]
             # T7: vectorized via src.knowledge (inert, golden-verified).
@@ -1504,6 +1538,7 @@ try:
                     agent_prox_flags = []
                     next_object_heading = np.zeros(Utility.params['num_robots'])
                 
+                    _trace_pre = _trace_env_pre(env_observations) if _trace is not None else None
                     # Build proximity observation
                     for i in range(Utility.params['num_robots']):
                         robot_failures.append(failures[i][0])
@@ -1516,6 +1551,9 @@ try:
                                 env_observations[i][7+filtered_indeces[j]] = 0.0
                             prox_value = np.sum(prox_values)              
                             agent_prox_flags.append(prox_value/float(len(filtered_indeces)))
+                    if _trace is not None:
+                        _trace_record_env(time_steps, _trace_pre, obj_stats, agent_prox_flags,
+                                          robot_stats, stats)
 
                     e2e_gsp_obs = [None] * Utility.params['num_robots']
                     # The main replay must carry the raw GSP-input vector (gsp_obs)

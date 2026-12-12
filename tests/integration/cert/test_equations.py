@@ -1,0 +1,213 @@
+from pathlib import Path
+
+import h5py
+import numpy as np
+import pytest
+import torch
+import yaml
+
+from src.instrument_trace import checkpoint_digest
+
+pytestmark = pytest.mark.integration
+
+BASE_GATE = Path(__file__).resolve().parents[3] / "cert" / "base_gate.yml"
+
+OVERRIDES = {"INSTRUMENT_TRACE": True, "GSP_BATCH_SIZE": 64, "EPISODE_TIME": 1500}
+PROX_ANGLES = np.array([7.5 + 15.0 * k for k in range(12)] + [-172.5 + 15.0 * k for k in range(12)])
+FILTER_DEG = 60.0
+LABEL_BINS = np.linspace(-1.0, 1.0, 41)
+
+_RUNS = {}
+
+
+@pytest.fixture
+def eq_run(run_main):
+    if "run" not in _RUNS:
+        _RUNS["run"] = run_main(OVERRIDES, episodes=1)
+    return _RUNS["run"]
+
+
+def _wrap_deg(d):
+    return (d + 180.0) % 360.0 - 180.0
+
+
+def labels_from_heading(theta_deg):
+    d = _wrap_deg(np.diff(np.mod(theta_deg, 360.0)))
+    return np.clip(np.radians(d) * 100.0, -1.0, 1.0)
+
+
+def _env(trace):
+    steps = trace["env_step"]
+    assert (steps == np.arange(steps.size)).all()
+    return {k: trace[k] for k in ("obj_heading", "prox_filtered", "prox_raw", "angle_to_cyl",
+                                  "robot_xy", "obj_xy", "force_stat")}
+
+
+def _act(trace, n):
+    steps = trace["step"].reshape(-1, n)
+    assert (steps == np.arange(1, steps.shape[0] + 1)[:, None]).all()
+    assert (trace["robot"].reshape(-1, n) == np.arange(n)).all()
+    return (trace["gsp_used"][:, 0].reshape(-1, n),
+            trace["gsp_head_input"].reshape(steps.shape[0], n, -1))
+
+
+def head_inputs(prox, prev_pred):
+    n = prox.shape[1]
+    idx = np.arange(n)
+    return np.stack([prox, prev_pred, prox[:, idx - 1], prev_pred[:, idx - 1],
+                     prox[:, (idx + 1) % n], prev_pred[:, (idx + 1) % n]], axis=-1)
+
+
+def _prev_pred(used):
+    return np.vstack([np.zeros((1, used.shape[1])), used])
+
+
+def test_eq1_label_from_object_heading(eq_run):
+    env = _env(eq_run.trace)
+    y = labels_from_heading(env["obj_heading"])
+    with h5py.File(eq_run.h5_path, "r") as f:
+        logged = np.asarray(f["episode_0000"]["gsp_target"], dtype=np.float64)
+    assert logged.shape == (y.size, 4)
+    np.testing.assert_allclose(logged, np.repeat(y[:, None], 4, axis=1), atol=1e-9)
+
+    stored = eq_run.trace["store_label"][:, 0]
+    assert stored.size > 0
+    np.testing.assert_allclose(stored, y[eq_run.trace["store_step"] - 1], atol=1e-6)
+
+    raw = np.radians(_wrap_deg(np.diff(np.mod(env["obj_heading"], 360.0))))
+    print(f"MEASURE eq1 steps={y.size} saturated_frac={np.mean(np.abs(raw) >= 0.01):.4f} "
+          f"max_abs_dtheta_rad={np.abs(raw).max():.4f} label_mean={y.mean():.4f} "
+          f"label_std={y.std():.4f}")
+
+
+def test_eq2_head_input_is_ring_neighbour_messages(eq_run):
+    env = _env(eq_run.trace)
+    prox = env["prox_filtered"]
+    facing = np.abs(_wrap_deg(PROX_ANGLES[None, None, :] - env["angle_to_cyl"][:, :, None])) \
+        < FILTER_DEG
+    other = np.where(facing, 0.0, env["prox_raw"]).sum(axis=-1)
+    np.testing.assert_allclose(prox, other / facing.sum(axis=-1), atol=1e-5)
+
+    used, head = _act(eq_run.trace, 4)
+    assert np.isnan(head[0]).all()
+    expected = head_inputs(prox[:-1], _prev_pred(used)[:-1])
+    np.testing.assert_allclose(head[1:], expected[1:used.shape[0]], atol=1e-6)
+
+    rel = env["robot_xy"] - env["obj_xy"][:, None, :]
+    order = np.argsort(np.arctan2(rel[..., 1], rel[..., 0]), axis=1)
+    ring = np.array([np.roll(np.arange(4), k) for k in range(4)])
+    cyclic = [any((o == r).all() or (o == r[::-1]).all() for r in ring) for o in order]
+    seen = other > 0
+    mean_ratio = np.median(prox[seen] / (other[seen] / (24 - facing.sum(axis=-1))[seen])) \
+        if seen.any() else float("nan")
+    print(f"MEASURE eq2 ring_frac={np.mean(cyclic):.4f} facing_counts="
+          f"{sorted(set(facing.sum(axis=-1).ravel().tolist()))} prox_over_true_mean_median="
+          f"{mean_ratio:.4f} prox_nonzero_frac={np.mean(prox > 0):.4f}")
+    assert all(cyclic)
+
+
+def test_eq5_stored_pair_alignment_and_filter(eq_run):
+    with open(BASE_GATE) as f:
+        assert yaml.safe_load(f)["GSP_STORE_FORCE_THRESHOLD"] == 0.0
+    trace = eq_run.trace
+    env = _env(trace)
+    prox = env["prox_filtered"]
+    used, _ = _act(trace, 4)
+    x = head_inputs(prox, _prev_pred(used))
+    y = labels_from_heading(env["obj_heading"])
+    n = 4
+    flat = np.stack([prox, prox[:, np.arange(n) - 1], prox[:, (np.arange(n) + 1) % n]],
+                    axis=-1).reshape(prox.shape[0], -1)[:, :n]
+
+    exp_step, exp_input, exp_label, own_disagree = [], [], [], 0
+    for s in range(1, prox.shape[0]):
+        for i in range(n):
+            chosen = flat[s - 1, i] > 0 and env["force_stat"][s, i, 0] > 0.0
+            own_disagree += chosen != (prox[s - 1, i] > 0)
+            if chosen:
+                exp_step.append(s)
+                exp_input.append(x[s - 1, i])
+                exp_label.append(y[s - 1])
+    np.testing.assert_array_equal(trace["store_step"], exp_step)
+    np.testing.assert_allclose(trace["store_input"], np.array(exp_input), atol=1e-6)
+    np.testing.assert_allclose(trace["store_label"][:, 0], exp_label, atol=1e-6)
+
+    xy, stat = env["robot_xy"], env["force_stat"]
+    np.testing.assert_allclose(
+        stat[..., 0], np.hypot(xy[..., 0] - stat[..., 1], xy[..., 1] - stat[..., 2]), atol=1e-3)
+    origin = np.abs(stat[..., 0] - np.hypot(xy[..., 0], xy[..., 1]))
+    print(f"MEASURE eq5 stored={len(exp_step)} of {n * (prox.shape[0] - 1)} "
+          f"filter_vs_own_prox_disagreements={own_disagree} "
+          f"force_stat_minus_dist_origin_max={origin.max():.4f} "
+          f"force_stat_min={stat[..., 0].min():.4f}")
+
+
+def test_logged_pred_target_corr_is_aligned(eq_run):
+    env = _env(eq_run.trace)
+    y = labels_from_heading(env["obj_heading"])
+    used, _ = _act(eq_run.trace, 4)
+    pred = used[1:]
+    target = np.repeat(y[1:used.shape[0]][:, None], 4, axis=1)
+    expected = np.corrcoef(pred.ravel(), target.ravel())[0, 1]
+    with h5py.File(eq_run.h5_path, "r") as f:
+        attrs = f["episode_0000"].attrs
+        logged = float(attrs["production_pred_vs_deltatheta_corr"])
+        assert float(attrs["gsp_pred_target_corr"]) == logged
+    misaligned = np.corrcoef(pred.ravel(), np.repeat(y[:-1][:, None], 4, 1).ravel())[0, 1]
+    print(f"MEASURE c40 aligned_corr={expected:.4f} old_misaligned_corr={misaligned:.4f}")
+    assert logged == pytest.approx(expected, abs=1e-6)
+
+
+def _head_file(model_dir, episode):
+    files = [p for p in model_dir.glob(f"Episode_{episode}_*intention*")
+             if "target" not in p.name and "critic" not in p.name
+             and not p.name.endswith("_feature_stats.npz")]
+    assert len(files) == 1, files
+    return files[0]
+
+
+def _rollout_labels(result):
+    trace = result.trace
+    labels = []
+    for ep in np.unique(trace["env_episode"]):
+        labels.append(labels_from_heading(trace["obj_heading"][trace["env_episode"] == ep]))
+    return np.concatenate(labels)
+
+
+def _kl(p_samples, q_samples):
+    p = np.histogram(p_samples, LABEL_BINS)[0] + 0.5
+    q = np.histogram(q_samples, LABEL_BINS)[0] + 0.5
+    p, q = p / p.sum(), q / q.sum()
+    return float(np.sum(p * np.log(p / q)))
+
+
+def test_eq7_self_reference_label_shift_after_one_head_update(run_main):
+    train = run_main({**OVERRIDES, "GSP_CHECKPOINT_EVERY": 1}, episodes=2)
+    tr = train.trace
+    end = [tr["gsp_step"][tr["learn_episode"] == ep][-1] for ep in (0, 1)]
+    assert end[0] >= 1 and end[1] - end[0] == 1, end
+
+    before = _head_file(train.model_dir, 0)
+    after = train.model_dir / "gsp_snapshots" / "gsp_ep0001.pt"
+    digests = {p: checkpoint_digest({"actor": torch.load(p, map_location="cpu")})
+               for p in (before, after)}
+    assert tr["gsp_head_digest"][tr["learn_episode"] == 0][-1] == digests[before]
+    assert tr["gsp_head_digest"][tr["learn_episode"] == 1][-1] == digests[after]
+
+    def rollout(head):
+        extra = None if head is None else ["--best_gsp_ckpt", str(head)]
+        return run_main(OVERRIDES, episodes=2, test=True, model_num=0,
+                        model_dir=train.model_dir, extra_args=extra)
+
+    runs = {"before": rollout(None), "after": rollout(after), "before_repeat": rollout(None)}
+    for name, path in (("before", before), ("after", after), ("before_repeat", before)):
+        assert (runs[name].trace["gsp_head_digest"] == digests[path]).all(), name
+        assert runs[name].trace["test_mode"].all()
+
+    y = {k: _rollout_labels(v) for k, v in runs.items()}
+    shift = _kl(y["after"], y["before"])
+    floor = _kl(y["before_repeat"], y["before"])
+    print(f"MEASURE eq7 head_steps={end} n_labels={[v.size for v in y.values()]} "
+          f"KL(after||before)={shift:.5f} KL(before_repeat||before)={floor:.5f} "
+          + " ".join(f"{k}:mean={v.mean():.5f},std={v.std():.5f},"
+                     f"sat={np.mean(np.abs(v) >= 1.0):.4f}" for k, v in y.items()))

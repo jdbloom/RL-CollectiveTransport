@@ -125,3 +125,50 @@ def test_learn_rows_carry_head_digest(tmp_path):
     writer.record_learn(3, -1, -1)
     ep0 = np.load(writer.close())
     assert ep0["gsp_head_digest"].tolist() == ["aa", "bb", ""]
+
+
+def test_env_rows_recorded(tmp_path):
+    writer = TraceWriter(str(tmp_path), max_steps=10)
+    prox = np.array([0.5, 0.0])
+    writer.record_env(0, 12.5, prox, np.ones((2, 24)), np.array([10.0, -20.0]),
+                      np.array([[1.0, 2.0], [3.0, 4.0]]), np.array([0.5, 0.25]),
+                      np.array([[2.2, 0.1, 0.2], [5.0, 0.0, 0.0]]))
+    prox[:] = 9
+    writer.record_env(1, 13.0, np.zeros(2), np.zeros((2, 24)), np.zeros(2),
+                      np.zeros((2, 2)), np.zeros(2), np.zeros((2, 3)))
+    ep0 = np.load(writer.close())
+    np.testing.assert_array_equal(ep0["env_step"], [0, 1])
+    np.testing.assert_array_equal(ep0["env_episode"], [0, 0])
+    np.testing.assert_array_equal(ep0["obj_heading"], [12.5, 13.0])
+    np.testing.assert_array_equal(ep0["prox_filtered"], [[0.5, 0.0], [0.0, 0.0]])
+    assert ep0["prox_raw"].shape == (2, 2, 24)
+    np.testing.assert_array_equal(ep0["angle_to_cyl"][0], [10.0, -20.0])
+    np.testing.assert_array_equal(ep0["robot_xy"][0], [[1.0, 2.0], [3.0, 4.0]])
+    np.testing.assert_array_equal(ep0["obj_xy"][0], [0.5, 0.25])
+    np.testing.assert_array_equal(ep0["force_stat"][0], [[2.2, 0.1, 0.2], [5.0, 0.0, 0.0]])
+
+
+def test_gsp_store_rows_recorded(tmp_path):
+    writer = TraceWriter(str(tmp_path), max_steps=10)
+    state = np.array([0.1, 0.2], dtype=np.float32)
+    writer.record_gsp_store(3, state, np.array([0.7], dtype=np.float32))
+    state[:] = 9
+    ep0 = np.load(writer.close())
+    np.testing.assert_array_equal(ep0["store_step"], [3])
+    np.testing.assert_array_equal(ep0["store_episode"], [0])
+    np.testing.assert_array_equal(ep0["store_input"], np.array([[0.1, 0.2]], dtype=np.float32))
+    np.testing.assert_array_equal(ep0["store_label"], np.array([[0.7]], dtype=np.float32))
+
+
+def test_env_and_store_rows_empty_when_unused(tmp_path):
+    writer = TraceWriter(str(tmp_path), max_steps=10)
+    writer.record_act(1, 0, 7, np.zeros(3), None, None, False, None, None, "none")
+    ep0 = np.load(writer.close())
+    assert ep0["env_step"].shape == (0,) and ep0["store_step"].shape == (0,)
+
+
+def test_record_env_beyond_max_steps_raises(tmp_path):
+    writer = TraceWriter(str(tmp_path), max_steps=2)
+    with pytest.raises(RuntimeError, match="exceeds max_steps"):
+        writer.record_env(3, 0.0, np.zeros(1), np.zeros((1, 24)), np.zeros(1),
+                          np.zeros((1, 2)), np.zeros(2), np.zeros((1, 3)))

@@ -41,7 +41,6 @@ def calculate_gsp_reward(GSP, old_cyl_ang, cyl_ang, next_heading_gsp, num_robots
         diff = angle_normalize_signed_deg(new_cyl_ang-old_cyl_ang)
         diff = math.radians(diff)
         raw_diff_rad = float(diff)  # capture BEFORE scaling/clipping
-        # Max rotation is 0.09 rad/step so we can multiply by 10 to get within range of -1, 1
         diff = np.clip(diff*100, -1, 1)
         label=diff
         # Vectorised per-robot computation — fp-identical to the loop above.
