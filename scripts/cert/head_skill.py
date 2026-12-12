@@ -18,7 +18,7 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "rl_code"))
 
 from scripts.cert.launch import launch  # noqa: E402
-from scripts.cert.probe_dataset import OBS_DIM, gsp_label  # noqa: E402
+from scripts.cert.probe_dataset import OBS_DIM, dump_strict_json, gsp_label  # noqa: E402
 from src.actor_layout import actor_input_layout  # noqa: E402
 from src.instrument_trace import checkpoint_digest  # noqa: E402
 
@@ -221,7 +221,7 @@ def point_status(metrics, n_crashed: int, n_episodes: int) -> dict:
         reasons.append("no metrics")
     else:
         reasons += [f"non-finite {d}.{f}" for d in DIFFS for f in ("point", "ci_low")
-                    if not np.isfinite(metrics[d][f])]
+                    if metrics[d][f] is None or not np.isfinite(metrics[d][f])]
     return {"status": "INVALID" if reasons else "VALID", "reasons": reasons}
 
 
@@ -261,7 +261,8 @@ def _primary_fail_message(final: dict, seeds: dict) -> str:
         if not seeds[str(seed)]["beats"]:
             by_construction.append(persist >= head + PERSIST_MARGIN)
     detail = "; ".join(parts)
-    if by_construction and all(by_construction):
+    all_valid = all(seeds[str(seed)]["status"] == "VALID" for seed in final)
+    if all_valid and by_construction and all(by_construction):
         return (f"FAIL expected by construction: persistence is an oracle the robots never "
                 f"observe and its measured R\u00b2 is >= head R\u00b2 + {PERSIST_MARGIN} on every "
                 f"failing seed ({detail}); see secondary for whether the head learns")
@@ -484,7 +485,7 @@ def main(argv=None):
         if a.n_boot < MIN_BOOT:
             raise ValueError(f"pre-registered bootstrap needs >= {MIN_BOOT} draws, "
                              f"got {a.n_boot}")
-        Path(a.out).write_text(json.dumps(report(a.eval, a.train, a.n_boot, design), indent=2))
+        dump_strict_json(report(a.eval, a.train, a.n_boot, design), a.out)
         return
     with open(a.config) as f:
         base = yaml.safe_load(f)
@@ -496,7 +497,7 @@ def main(argv=None):
         result = evaluate(out, base, a.seed, Path(a.model_dir), a.model_num, a.episodes,
                           a.episode_time)
     result["config"] = str(a.config)
-    (out / f"{a.cmd}.json").write_text(json.dumps(result, indent=2))
+    dump_strict_json(result, out / f"{a.cmd}.json")
 
 
 if __name__ == "__main__":

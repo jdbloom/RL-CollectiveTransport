@@ -32,12 +32,17 @@ All tests named below are in `tests/integration/cert/` and run on the production
 
 `ŷ_{i,t} = Φ(x_{i,t})` and `ỹ_{i,t}` is spliced into the actor input for `a_t`, as `degrees(ỹ/10)` at agent.py:577. It is not lagged.
 
-- Code: Main.py:1795-1807 (predict), then Main.py:2170 and Main.py:1181 (`make_agent_state`), then the act site.
+- Code: the Φ forward call for GSP-N is `model.choose_agent_gsp(agent_gsp_states, test_mode)` at Main.py:1747 (the other variants call it at 1685, 1757, 1768). Main.py:1778-1799 builds the clean trace copy and unpacks the per-robot prediction into `next_heading_gsp` (raw capture follows). Then Main.py:2170 and Main.py:1181 (`make_agent_state`), then the act site.
+- First act: `next_heading_gsp` and `old_heading_gsp` are zero-initialised per episode (Main.py:961-963), so `a_0` splices a zero prediction, not a head output. The trace records `NaN` for that row (Main.py:968). The head input at `t = 0` uses `ỹ_{·,−1} = 0`, as in eq. 2.
 - Test (Task 1/3): `test_trace.py::test_trace_written_with_expected_keys`. It checks that the actor slot equals `degrees((gsp_pred+pred_noise)/10)` on the same act row. The ordering of `x` against `p̄_t` is covered by the eq. 2 test.
 
 ## 4. Train noise
 
-`ε ~ N(0, NOISE = 0.1)`. It is added and clamped to ±`min_max_action` (the actor's value, 1.0) in GSP-RL actor.py:746-750, and only when `test` is false. In eval `ε = 0`.
+`ε ~ N(0, NOISE = 0.1)`. It is added in GSP-RL actor.py:748-749, and only when `test` is false. In eval `ε = 0`.
+
+The clamp at actor.py:750 is unconditional, so it also runs in eval: `ỹ = clamp(ŷ + ε, ±min_max_action)` in training and `ỹ = clamp(ŷ, ±min_max_action)` in eval. In eval it is a no-op when `GSP_MIN_MAX_ACTION ≤ MIN_MAX_ACTION` (both 1.0 in `cert/base_gate.yml`): the DDPG head output is `tanh · min_max_action` (GSP-RL gsp_rl/src/networks/ddpg.py, the default `use_linear_output=False`), which already lies inside the clamp bound. So `ỹ = ŷ` in eval holds.
+
+`GSP_PREDICTION_DETERMINISTIC` (agent.py:239, used at agent.py:1058) makes `choose_agent_gsp` call `choose_action` with `test = True` even in training. Then `ε = 0` and `ỹ = ŷ` in training too, and the fed-back previous prediction is clean (this removes train/eval shift #2 in eq. 2). The default is off, and the key is absent from `cert/base_gate.yml`, so the certified gate runs with noisy feedback. Absent and `false` behave the same (`config.get(..., False)`).
 
 - Test (Task 1/5): `test_trace.py::test_trace_written_with_expected_keys` (noise std ≈ 0.1, nonzero in train) and `test_eval_mode.py::test_eval_mode_is_eval` (noise = 0 in eval).
 
@@ -55,7 +60,12 @@ At loop step `t + 1`, robot i stores `(x_{i,t}, y_t)` into the head replay if `p
 
 The head attempts one update when `actor learn_step_counter % GSP_LEARNING_FREQUENCY == 0` (checked before the actor update). That gives `ceil(U/N)` attempts. The head is frozen between updates.
 
-- Code: GSP-RL actor.py:977. Test (Task 9): `test_offset.py::test_gsp_updates_every_n_actor_updates`, `::test_head_frozen_between_updates`.
+- Gates inside `Actor.learn` (GSP-RL actor.py:960-979), in order:
+  1. actor.py:967: return if the actor replay `mem_ctr < batch_size`. No head attempt happens before the actor replay holds one batch.
+  2. actor.py:976: skip the head if `gsp_head_frozen` (`GSP_HEAD_FROZEN`).
+  3. actor.py:977: attempt only when `learn_step_counter % gsp_learning_offset == 0`.
+  4. actor.py:1052 (`learn_gsp`): return without an update if the GSP replay `mem_ctr < gsp_batch_size`. An attempt can therefore be a no-op, so updates ≤ attempts.
+- Code: GSP-RL actor.py:960-979 and 1051-1053. Test (Task 9): `test_offset.py::test_gsp_updates_every_n_actor_updates`, `::test_head_frozen_between_updates`.
 
 ## 7. Self-reference (measurement, C-6)
 

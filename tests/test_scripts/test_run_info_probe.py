@@ -92,3 +92,23 @@ def test_probe_rejects_duplicate_seed(tmp_path):
     b = _eval_dir(tmp_path, "b")
     with pytest.raises(ValueError, match="seed"):
         _probe([a, b], n_boot=10, n_perm=200)
+
+
+def test_probe_output_is_strict_json_with_null(tmp_path, monkeypatch):
+    from scripts.cert import run_info_probe
+    out = tmp_path / "p.json"
+    monkeypatch.setattr(run_info_probe, "_probe",
+                        lambda *a: {"x": float("nan"), "null": [float("inf"), 0.5]})
+    run_info_probe.main(["probe", "--eval", "d", "--n-boot", "1", "--n-perm", "1",
+                         "--out", str(out)])
+    assert json.loads(out.read_text()) == {"x": None, "null": [None, 0.5]}
+
+
+def test_cert_conftest_names_hdf5_extra_when_h5py_missing(monkeypatch):
+    import importlib
+    import sys
+    monkeypatch.delitem(sys.modules, "tests.integration.cert.conftest", raising=False)
+    conftest = importlib.import_module("tests.integration.cert.conftest")
+    monkeypatch.setitem(sys.modules, "h5py", None)
+    with pytest.raises(ImportError, match="hdf5"):
+        conftest.require_h5py()

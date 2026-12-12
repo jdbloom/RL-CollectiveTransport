@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import numpy as np
@@ -6,6 +7,20 @@ from src.env import calculate_gsp_reward
 
 OBS_DIM = 31
 GOAL_BEARING_INDEX = 1
+
+
+def _nulled(obj):
+    if isinstance(obj, (float, np.floating)):
+        return float(obj) if np.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _nulled(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_nulled(v) for v in obj]
+    return obj
+
+
+def dump_strict_json(obj, path) -> None:
+    Path(path).write_text(json.dumps(_nulled(obj), indent=2, allow_nan=False))
 
 
 def gsp_label(theta_old_deg: float, theta_new_deg: float) -> float:

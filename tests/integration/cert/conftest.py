@@ -7,6 +7,19 @@ from scripts.cert.launch import ARGOS_BIN, RunResult, launch
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 BASE_GATE = PROJECT_ROOT / "cert" / "base_gate.yml"
+HDF5_MISSING = ("h5py is not installed; the cert integration tests read h5 logs. "
+                "Install the poetry extra: poetry install -E hdf5")
+
+
+def require_h5py():
+    try:
+        import h5py  # noqa: F401
+    except ImportError as exc:
+        raise ImportError(HDF5_MISSING) from exc
+
+
+require_h5py()
+
 TEST_EPISODE_TIME = 400
 RUN_TIMEOUT_S = 1800
 
