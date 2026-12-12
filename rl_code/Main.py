@@ -4,19 +4,25 @@ import src.agent as Agent
 from src.env import calculate_gsp_reward, ZMQ_Utility, angle_normalize_signed_deg
 from src.knowledge import build_global_knowledge, build_g_knowledge_all
 from src.hdf5_logger import HDF5Logger
-from src.pred_ablation import apply_pred_ablation, RunningMeanState
+from src.pred_ablation import (PredHistory, apply_pred_ablation, applied_mode,
+                               validate_ablation_config, NOISE_STD_KEY)
 from src.obs_delay import ObsDelayBuffer
 from src.obs_mask import ObsMask
 from src.restore_splice import RestoreSplice
 from src.contact_rule import ContactRule
+from src.actor_layout import actor_input_layout
 from src.goal_rule import GoalBonusRule
 from src.zmq_diagnostics import DiagnosticSocket
 from src.diagnostics import ExperimentLogger
-from src.instrument_trace import TraceWriter, CallCounter
+from src.instrument_trace import TraceWriter, CallCounter, checkpoint_digest, stats_snapshot
+from src.determinism import apply_determinism_settings
+from src.gsp_offset import EpisodeOffsetMeter, gsp_learning_offset
+from src.gsp_bans import reject_banned_gsp_config
 
 #from python_code.comms_viz import viz
 
 import argparse
+import hashlib
 from collections import namedtuple, deque
 from struct import pack, unpack, Struct
 import numpy as np
@@ -63,10 +69,35 @@ config_path = os.path.join(recording_path, 'agent_config.yml')
 with open(config_path, 'r') as file:
     config = yaml.safe_load(file)
 
+if config.get('SEED') is None:
+    raise ValueError(f"{config_path}: SEED is required; Python/NumPy/torch RNGs are seeded from it")
+seed = int(config['SEED'])
+_determinism_enabled = config.get('DETERMINISM_ENABLED')
+_determinism_enabled = False if _determinism_enabled is None else _determinism_enabled
+if not isinstance(_determinism_enabled, bool):
+    raise ValueError(f"DETERMINISM_ENABLED must be a bool, got {_determinism_enabled!r}")
+apply_determinism_settings(seed=seed, enabled=_determinism_enabled)
+
+if args.best_gsp_ckpt is not None:
+    if not args.test:
+        raise ValueError("best_gsp_ckpt requires test mode (--test)")
+    if not os.path.isfile(args.best_gsp_ckpt):
+        raise FileNotFoundError(f"best_gsp_ckpt {args.best_gsp_ckpt} does not exist")
+if args.test:
+    _model_num = config.get('MODEL_NUM')
+    if _model_num is None:
+        raise ValueError("MODEL_NUM required in test mode")
+    if args.model_path is None:
+        raise ValueError("--model_path required in test mode")
+    if os.path.basename(args.model_path.rstrip('/')) != f"Episode_{_model_num}":
+        raise ValueError(f"MODEL_NUM {_model_num} does not match --model_path {args.model_path}")
 if args.model_path is not None:
     model_file_path = os.path.join(containing_folder, args.model_path)
 learning_scheme = config['LEARNING_SCHEME']
 learn_every = int(config.get('LEARN_EVERY', 1))
+if config['GSP']:
+    _gsp_offset = gsp_learning_offset(config)
+    reject_banned_gsp_config(config)
 port = str(config['PORT'])
 test_mode = args.test
 train_mode = not test_mode
@@ -113,7 +144,14 @@ hdf5_writer = HDF5Logger(
     rl_ct_branch=config.get("RL_CT_BRANCH"),
     gsp_rl_branch=config.get("GSP_RL_BRANCH"),
     count_episodes=train_mode,  # public counter reflects TRAINING episodes only
+    # gsp_heading row r is the fresh prediction for the label on row r+1. Under
+    # GSP_ACTION_CONDITIONED the column holds the act-site row, whose alignment
+    # is not certified, so the corr attrs are omitted.
+    pred_target_shift=None if bool(config.get('GSP_ACTION_CONDITIONED', False)) else 1,
 )
+if bool(config.get('GSP_ACTION_CONDITIONED', False)):
+    log.warning("GSP_ACTION_CONDITIONED: h5 production_pred_vs_deltatheta_corr / "
+                "gsp_pred_target_corr NOT written (pred/label alignment uncertified, C-40)")
 
 # Per-episode diagnostics (FAU / weight norms / effective rank / Q-gap / pred
 # diversity). Opt-in via config['DIAGNOSTICS_ENABLED']. The rolling gsp_obs_pool
@@ -180,7 +218,7 @@ _restore_splice = RestoreSplice(
     gsp_enabled=bool(config['GSP']),
     share_prox_values=bool(args.share_prox_values),
     train_mode=train_mode,
-    seed=int(config.get('SEED', 0)),
+    seed=seed,
 )
 log.info("RESTORE_SPLICE: %s", _restore_splice.describe())
 # late_splice widens the actor input by the appended restore slot — the same
@@ -231,14 +269,42 @@ agent_nn_args = {
 }
 
 
+def _weights_digest(m):
+    # Mirrors the files Actor.save_model writes for the traced configuration
+    # (DQN/DDQN actor, stateless DDPG GSP head), keyed by checkpoint suffix.
+    nets = {m.networks['q_eval'].name: m.networks['q_eval']}
+    if config['GSP']:
+        for key in ('actor', 'target_actor', 'critic', 'target_critic'):
+            net = m.gsp_networks[key]
+            nets[net.name + '_intention'] = net
+    return checkpoint_digest({name: net.state_dict() for name, net in nets.items()})
+
+
+def _log_loaded(m):
+    if m.networks['learning_scheme'] in ('DQN', 'DDQN'):
+        log.info("LOADED checkpoint=%s sha=%s", model_file_path, _weights_digest(m))
+    else:
+        log.warning("LOADED_UNVERIFIED checkpoint=%s scheme=%s",
+                    model_file_path, m.networks['learning_scheme'])
+
+
+def _log_loaded_head():
+    with open(args.best_gsp_ckpt, 'rb') as fh:
+        sha = hashlib.sha256(fh.read()).hexdigest()
+    log.info("LOADED gsp_head_checkpoint=%s sha=%s (head chosen separately from actor %s)",
+             args.best_gsp_ckpt, sha, model_file_path)
+
+
 if args.independent_learning:
     models = [Agent.Agent(id=i, **agent_nn_args) for i in range(Utility.params['num_robots'])]
     if test_mode:
         [models[i].load_model(model_file_path) for i in range(Utility.params['num_robots'])]
+        _log_loaded(models[0])
         if args.best_gsp_ckpt:
             log.info(f'Loading best GSP-head checkpoint from {args.best_gsp_ckpt}')
             for m in models:
                 m.load_gsp_head_snapshot(args.best_gsp_ckpt)
+            _log_loaded_head()
 else:
     if args.trained_num_robots is not None:
         agent_nn_args['n_agents'] = int(args.trained_num_robots)
@@ -247,10 +313,22 @@ else:
         model = Agent.Agent(id = 0, **agent_nn_args)
     if test_mode:
         model.load_model(model_file_path)
+        _log_loaded(model)
         if args.best_gsp_ckpt:
             log.info(f'Loading best GSP-head checkpoint from {args.best_gsp_ckpt}')
             model.load_gsp_head_snapshot(args.best_gsp_ckpt)
+            _log_loaded_head()
 
+
+# GSP arm identity, logged once where the actor input layout is fixed.
+_arm_m = models[0] if args.independent_learning else model
+_arm, _arm_slot = actor_input_layout(
+    config, num_obs, getattr(_arm_m, 'gsp_network_output', None),
+    getattr(_arm_m, 'gsp_actor_latent_primary', False))
+if _arm_slot is None:
+    log.info("GSP DISENGAGED arm=%s actor_input_width=%d", _arm, num_obs)
+else:
+    log.info("GSP ENGAGED arm=%s slot=[%d,%d)", _arm, *_arm_slot)
 
 # Send acknowledgment
 socket.send(b"ok")
@@ -521,12 +599,21 @@ if not isinstance(_instrument_trace, bool):
     raise ValueError(f"INSTRUMENT_TRACE must be a bool, got {_instrument_trace!r}")
 _trace = None
 _trace_gsp_attempts = None
+_offset_meter = None
+if config['GSP']:
+    _offset_models = models if args.independent_learning else [model]
+    _offset_counters = {id(m): CallCounter(m, 'learn_gsp') for m in _offset_models}
+    _offset_meter = EpisodeOffsetMeter(_gsp_offset, _offset_models,
+                                       lambda m: _offset_counters[id(m)].count)
 if _instrument_trace:
     if args.independent_learning:
         raise ValueError("INSTRUMENT_TRACE requires the shared CTDE model "
                          "(--independent_learning off)")
     if _actcond:
         raise ValueError("INSTRUMENT_TRACE does not support GSP_ACTION_CONDITIONED")
+    if model.networks['learning_scheme'] not in ('DQN', 'DDQN'):
+        raise ValueError("INSTRUMENT_TRACE supports only the DQN/DDQN actor "
+                         f"(got {model.networks['learning_scheme']})")
     if config['GSP']:
         _trace_gsp_scheme = model.gsp_networks['learning_scheme']
         if (_trace_gsp_scheme != 'DDPG' or model.recurrent_gsp or model.attention_gsp
@@ -536,7 +623,7 @@ if _instrument_trace:
                 "INSTRUMENT_TRACE supports only the stateless DDPG GSP head "
                 f"(got scheme={_trace_gsp_scheme}, recurrent={model.recurrent_gsp}, "
                 f"attention={model.attention_gsp})")
-        _trace_gsp_attempts = CallCounter(model, 'learn_gsp')
+        _trace_gsp_attempts = _offset_counters[id(model)]
     _trace_max_steps = config.get('INSTRUMENT_TRACE_MAX_STEPS')
     if _trace_max_steps is None:
         _trace_max_steps = config.get('EPISODE_TIME')
@@ -549,6 +636,47 @@ if _instrument_trace:
     log.info("INSTRUMENT_TRACE ENGAGED path=%s max_steps=%d", _trace_path, _trace_max_steps)
 else:
     log.info("INSTRUMENT_TRACE: off")
+
+
+def _trace_record_learn():
+    _trace.record_learn(
+        model.networks['learn_step_counter'],
+        -1 if _trace_gsp_attempts is None else model.gsp_networks['learn_step_counter'],
+        -1 if _trace_gsp_attempts is None else _trace_gsp_attempts.count,
+        '' if _trace_gsp_attempts is None
+        else checkpoint_digest({'actor': model.gsp_networks['actor'].state_dict()}))
+
+
+def _trace_env_pre(env_observations):
+    return ([np.array(o[7:31], dtype=np.float64) for o in env_observations],
+            [float(o[5]) for o in env_observations])
+
+
+def _trace_record_env(step, pre, obj_stats, prox_flags, robot_stats, stats):
+    _trace.record_env(step, obj_stats[5], prox_flags, pre[0], pre[1],
+                      [(r[0], r[1]) for r in robot_stats], (obj_stats[0], obj_stats[1]),
+                      [(st[0], st[2], st[3]) for st in stats])
+
+
+def _trace_gsp_store_hook():
+    original = model.store_gsp_transition
+    replay = model.gsp_networks['replay']
+
+    def store(s, a, r, s_, d):
+        original(s, a, r, s_, d)
+        slot = (replay.mem_ctr - 1) % replay.mem_size
+        _trace.record_gsp_store(time_steps, replay.state_memory[slot],
+                                replay.action_memory[slot])
+
+    model.store_gsp_transition = store
+
+
+if _instrument_trace and config['GSP']:
+    _trace_gsp_store_hook()
+
+
+def _trace_weights_digest():
+    return _weights_digest(model)
 
 
 def _as_pred_vec(ctde_gsp, i, k):
@@ -652,21 +780,31 @@ log.info(_contact_rule.startup_line())
 _goal_rule = GoalBonusRule(config)
 log.info(_goal_rule.startup_line())
 
-# M2 — eval-time GSP prediction ablation (GSP_EVAL_ABLATE_PRED).
-# Read once at startup. The prediction transform is applied at the single
-# next_heading_gsp injection site via src.pred_ablation.apply_pred_ablation.
-# 'none' (default) is a literal identity no-op → training path stays bit-exact.
-# The 'shuffle' mode needs a seeded rng (deterministic per SEED); the
-# 'frozen_mean' mode needs a per-episode running-mean accumulator (reset at
-# episode start). Both are inert on the default 'none' path.
-# See docs/research/2026-07-04-gsp-actor-usage-instrumentation-prereg.md (M2).
+# M2 — eval-time GSP prediction ablation (GSP_EVAL_ABLATE_PRED), see
+# src/pred_ablation.py for the modes. Applied ONCE per step to the (R, K)
+# array of all robots' predictions (_ablate_step) before it is spliced into
+# any actor state; 'none' (default) never calls it → training stays bit-exact.
+# _pred_history holds this episode's un-ablated predictions (frozen_mean,
+# time_shuffle) and is rebuilt at every episode boundary. The ablation changes
+# ONLY the actor's GSP input slot (next_heading_gsp): _raw_heading_gsp keeps
+# the un-ablated prediction, and old_heading_gsp (the head's prev_gsp input and
+# the neighbour messages next step) is copied from it (audit C-47).
 _gsp_eval_ablate_pred = str(config.get('GSP_EVAL_ABLATE_PRED', 'none'))
-log.info("GSP_EVAL_ABLATE_PRED = %s", _gsp_eval_ablate_pred)
-_pred_ablation_rng = np.random.default_rng(int(config.get('SEED', 0)))
-# Per-episode running-mean accumulator for the 'frozen_mean' mode. Reconstructed
-# at each episode boundary (see episode-init block) so the mean never bleeds
-# across episodes. Initialized here for module scope; reset per episode below.
-_pred_frozen_mean_state = RunningMeanState()
+_gsp_eval_ablate_noise_std = config.get(NOISE_STD_KEY)
+validate_ablation_config(_gsp_eval_ablate_pred, _gsp_eval_ablate_noise_std)
+log.info("GSP_EVAL_ABLATE_PRED = %s (%s = %s)", _gsp_eval_ablate_pred,
+         NOISE_STD_KEY, _gsp_eval_ablate_noise_std)
+_pred_ablation_rng = np.random.default_rng(seed)
+_pred_history = None
+_pred_ablation_applied = 'none'
+
+
+def _ablate_step(raw_preds):
+    mode = applied_mode(_gsp_eval_ablate_pred, _pred_history)
+    out = apply_pred_ablation(_gsp_eval_ablate_pred, raw_preds, _pred_ablation_rng,
+                              _pred_history.array, noise_std=_gsp_eval_ablate_noise_std)
+    _pred_history.append(raw_preds)
+    return out, mode
 
 # Eval-time feature-stats warm-up (GSP_EVAL_FEATURE_STATS_WARMUP_EPISODES).
 # The GSP_E2E_NORMALIZE_FEATURE standardizer's running stats are part of the
@@ -717,6 +855,24 @@ if _gsp_eval_stats_warmup_eps > 0 and test_mode:
             "warm-up active with --best_gsp_ckpt: stats will be warmed on "
             "the snapshot head's predictions"
         )
+# A cold standardizer (count == 0) is the identity transform: the actor would
+# act on the raw feature it was never trained on (2026-07-10 incident). The
+# explicit warm-up burn-in is the only sanctioned cold start at eval; anything
+# else (missing / unreadable / never-updated stats) fails loud here.
+if test_mode:
+    for _m in (models if args.independent_learning else [model]):
+        _stats = getattr(_m, 'gsp_feature_stats', None)
+        if _stats is None:
+            continue
+        if _stats.count == 0 and _gsp_eval_stats_warmup_eps == 0:
+            raise RuntimeError(
+                f"GSP feature standardizer is COLD at eval (count=0) after loading "
+                f"{model_file_path}: no training stats were restored, so standardize() "
+                f"would be the identity. Use a checkpoint with *_feature_stats.npz or "
+                f"set GSP_EVAL_FEATURE_STATS_WARMUP_EPISODES > 0")
+        log.info("GSP feature standardizer ENGAGED at eval: count=%d mean=%s std=%s "
+                 "warmup_eps=%d", _stats.count, _stats.mean, _stats.std,
+                 _gsp_eval_stats_warmup_eps)
 
 # M4 — candidate-target logging (GSP_LOG_CANDIDATE_TARGETS).
 # When 1, all four candidate GSP targets (delta_theta, future_prox, cyl_kin Δx/Δy/Δθ,
@@ -783,6 +939,8 @@ try:
         # phase gating + first-episodes engaged-path range logging). No-op off.
         _restore_splice.set_episode(ep_counter)
         log.info("Episode %d starting", ep_counter)
+        if _offset_meter is not None:
+            _offset_meter.start_episode()
 
         if not exp_done:
             time_steps = 0
@@ -802,6 +960,7 @@ try:
                 _gsp_K = getattr(_model_for_gsp_k, 'gsp_network_output', 1) if config.get('GSP') else 1
             next_heading_gsp = np.zeros((Utility.params['num_robots'], _gsp_K))
             old_heading_gsp = np.zeros((Utility.params['num_robots'], _gsp_K))
+            _raw_heading_gsp = np.zeros((Utility.params['num_robots'], _gsp_K))
             # INSTRUMENT_TRACE: per-robot head output / noise behind the
             # prediction currently spliced into agent_states; NaN until the
             # first prediction of the episode.
@@ -811,6 +970,12 @@ try:
             else:
                 _trace_pred = None
                 _trace_noise = None
+            # INSTRUMENT_TRACE: the per-robot GSP head input behind gsp_pred
+            # (GSP-N / GSP-B only, where the head input is per robot).
+            _trace_head_input = (
+                np.full((Utility.params['num_robots'], model.gsp_network_input), np.nan)
+                if _trace is not None and config['GSP']
+                and (model.gsp_neighbors or model.gsp_broadcast) else None)
             # [ACTCOND] per-robot (N, K) per-action forecast stash, written at
             # the GSP-predict site and consumed at the NEXT act site (the act
             # site runs before the predict site within a loop iteration, so
@@ -825,6 +990,9 @@ try:
                 )
                 if _actcond else None
             )
+            # [ACTCOND] un-ablated copy of the stash; the chosen row feeds
+            # _raw_heading_gsp (head prev_gsp / neighbour messages).
+            _actcond_raw_preds = _actcond_preds.copy() if _actcond else None
             # [ACTCOND] FIX 1: per-robot index of the most recently REALIZED
             # action (init 0, updated at the act site). The eval-ablation
             # fold-stream reads the forecast row at this index — one
@@ -854,9 +1022,9 @@ try:
             _prev_robot_x = None
             _prev_robot_y = None
             _prev_cyl_bearing = None
-            # M2: reset the frozen_mean running-mean accumulator at every episode
-            # boundary so the prediction mean never bleeds across episodes.
-            _pred_frozen_mean_state = RunningMeanState()
+            # M2: per-episode prediction history so frozen_mean / time_shuffle
+            # never draw across episodes.
+            _pred_history = PredHistory(Utility.params['num_robots'], _gsp_K)
             # OBS_DELAY_K: reset the actor-observation delay buffer at every
             # episode boundary so no observation leaks from the previous episode
             # (the #1 correctness risk). On the default k=0 path this is inert.
@@ -900,6 +1068,11 @@ try:
             if _gsp_eval_stats_warmup_eps > 0:
                 for _m in (models if args.independent_learning else [model]):
                     _m.gsp_eval_stats_warmup_active = _in_stats_warmup
+            # Mode the trace records for the value the actor receives; the
+            # first act of an episode splices the zero init, which for
+            # time_shuffle is the empty-history case.
+            _pred_ablation_applied = ('none' if _in_stats_warmup else
+                                      applied_mode(_gsp_eval_ablate_pred, _pred_history))
 
             # Receive initial observations from the environment
             env_observations, failures, rewards, stats, robot_stats, obj_stats = Utility.parse_msgs(msgs)
@@ -933,6 +1106,7 @@ try:
             else:
                 running_reward = 0
         
+            _trace_pre = _trace_env_pre(env_observations) if _trace is not None else None
             for i in range(Utility.params['num_robots']):
                 if failures[i][0]:
                     agent_prox_flags.append(0)
@@ -944,6 +1118,8 @@ try:
                         env_observations[i][7+filtered_indeces[j]] = 0.0
                     prox_value = np.sum(prox_values)
                     agent_prox_flags.append(prox_value/float(len(filtered_indeces)))
+            if _trace is not None:
+                _trace_record_env(0, _trace_pre, obj_stats, agent_prox_flags, robot_stats, stats)
         
             #Define Global Knowledge: [positions, velocities]
             # T7: vectorized via src.knowledge (inert, golden-verified).
@@ -1066,23 +1242,6 @@ try:
                     time_steps += 1
                     robot_failures = []
 
-                    # INSTRUMENT_TRACE: agent_states[i] is the exact array the
-                    # acting call below receives (per-robot or batched path);
-                    # next_heading_gsp[i] is the (post-ablation) value it was
-                    # spliced from.
-                    if _trace is not None:
-                        _trace_ablation_mode = 'none' if _in_stats_warmup else _gsp_eval_ablate_pred
-                        for i in range(Utility.params['num_robots']):
-                            _trace.record_act(
-                                time_steps, i, id(model.networks), agent_states[i],
-                                None if _trace_pred is None else _trace_pred[i],
-                                slice(len(_actor_env_obs[i]), len(_actor_env_obs[i]) + _gsp_K)
-                                if config['GSP'] else None,
-                                test_mode,
-                                None if _trace_noise is None else _trace_noise[i],
-                                next_heading_gsp[i] if config['GSP'] else None,
-                                _trace_ablation_mode)
-
                     # #53-B: one stacked forward for all robots when the
                     # batched gate is on and no robot is failed this step
                     # (bool(f) mirrors choose_agent_action's `if failures:`
@@ -1115,6 +1274,7 @@ try:
                             actions.append(action_num)
                             if not model.failed:
                                 next_heading_gsp[i] = _actcond_preds[i][action_num]
+                                _raw_heading_gsp[i] = _actcond_raw_preds[i][action_num]
                                 agent_states[i] = model.make_agent_state(
                                     _actor_env_obs[i],
                                     heading_gsp=next_heading_gsp[i])
@@ -1153,6 +1313,31 @@ try:
                                 action, action_num = model.choose_agent_action(agent_states[i], failures[i], test_mode)
                             actions_to_take.append(action)
                             actions.append(action_num)
+
+                    # INSTRUMENT_TRACE: agent_states[i] is the exact array the
+                    # acting call above received (per-robot or batched path);
+                    # next_heading_gsp[i] is the (post-ablation) value it was
+                    # spliced from; actions[i] is the action it chose and actor_greedy
+                    # the exploration-free argmax of q_eval on the same input.
+                    if _trace is not None:
+                        _trace_ablation_mode = _pred_ablation_applied
+                        _trace_stats = stats_snapshot(getattr(model, 'gsp_feature_stats', None))
+                        for i in range(Utility.params['num_robots']):
+                            _trace.record_act(
+                                time_steps, i, id(model.networks), agent_states[i],
+                                None if _trace_pred is None else _trace_pred[i],
+                                slice(len(_actor_env_obs[i]), len(_actor_env_obs[i]) + _gsp_K)
+                                if config['GSP'] else None,
+                                test_mode,
+                                None if _trace_noise is None else _trace_noise[i],
+                                next_heading_gsp[i] if config['GSP'] else None,
+                                _trace_ablation_mode,
+                                actor_action=actions[i],
+                                actor_greedy=model.DQN_DDQN_choose_action(
+                                    agent_states[i], model.networks),
+                                feature_stats=_trace_stats,
+                                gsp_head_input=None if _trace_head_input is None
+                                else _trace_head_input[i])
 
                     old_failures = failures[:]
                     # Take Step
@@ -1350,7 +1535,7 @@ try:
 
                     old_agent_prox_flags = list(agent_prox_flags)
                     neighbors_old_heading_gsp = old_heading_gsp.copy()
-                    old_heading_gsp = next_heading_gsp.copy()
+                    old_heading_gsp = _raw_heading_gsp.copy()
 
                     new_agent_states = []
                     force_mags = []
@@ -1359,6 +1544,7 @@ try:
                     agent_prox_flags = []
                     next_object_heading = np.zeros(Utility.params['num_robots'])
                 
+                    _trace_pre = _trace_env_pre(env_observations) if _trace is not None else None
                     # Build proximity observation
                     for i in range(Utility.params['num_robots']):
                         robot_failures.append(failures[i][0])
@@ -1371,6 +1557,9 @@ try:
                                 env_observations[i][7+filtered_indeces[j]] = 0.0
                             prox_value = np.sum(prox_values)              
                             agent_prox_flags.append(prox_value/float(len(filtered_indeces)))
+                    if _trace is not None:
+                        _trace_record_env(time_steps, _trace_pre, obj_stats, agent_prox_flags,
+                                          robot_stats, stats)
 
                     e2e_gsp_obs = [None] * Utility.params['num_robots']
                     # The main replay must carry the raw GSP-input vector (gsp_obs)
@@ -1495,15 +1684,6 @@ try:
                             for i in range(Utility.params['num_robots']):
                                 next_object_heading[i] = models[i].choose_agent_gsp(agent_prox_flags, test_mode)
                                 next_heading_gsp[i] = next_object_heading[i]
-                                # M2 eval-time prediction ablation (injection site).
-                                # 'none' (default) is a literal identity no-op.
-                                # Deferred during the feature-stats warm-up burn-in
-                                # (stats must reflect the true prediction stream).
-                                if _gsp_eval_ablate_pred != 'none' and not _in_stats_warmup:
-                                    next_heading_gsp[i] = apply_pred_ablation(
-                                        next_heading_gsp[i], _gsp_eval_ablate_pred,
-                                        _pred_ablation_rng, _pred_frozen_mean_state,
-                                    )
                         else:
                             if model.gsp_neighbors:
                                 # Pass env_observations when input enrichment flags are active.
@@ -1522,10 +1702,8 @@ try:
                                     # the NEXT act site (which sets
                                     # next_heading_gsp[i] from the CHOSEN row —
                                     # deliberately NOT set here). Eval ablation
-                                    # (frozen_mean/zero) is applied to EACH row:
-                                    # severed identically across actions, the
-                                    # diagonal collapses to plain Q — exactly
-                                    # the causal-use test. choose_agent_gsp is
+                                    # is applied once per step after this loop.
+                                    # choose_agent_gsp is
                                     # NOT called (the conditioned head's input
                                     # width is GSP_INPUT_SIZE + N; a plain
                                     # forward would be a width mismatch).
@@ -1541,40 +1719,22 @@ try:
                                                 "predict_gsp_actions returned "
                                                 f"shape {_p_rows.shape}, expected "
                                                 f"({_actcond_n}, {_gsp_K}).")
-                                        if _gsp_eval_ablate_pred != 'none' and not _in_stats_warmup:
-                                            # FIX 1 (review): apply the ablation
-                                            # ONCE per robot per step, then
-                                            # BROADCAST the single ablated
-                                            # vector to all N rows. A per-row
-                                            # apply would fold N vectors/robot
-                                            # into RunningMeanState — rows would
-                                            # diverge (each sees the mean after
-                                            # a different fold count), the
-                                            # severing arm would leak row-
-                                            # varying signal, and the
-                                            # accumulator would track NxR per-
-                                            # action forecasts instead of R
-                                            # realized predictions. Fold-stream
-                                            # = realized-action rows only: the
-                                            # row at the robot's LAST chosen
-                                            # action index (init 0) is the
-                                            # realized-prediction analog,
-                                            # matching baseline cardinality
-                                            # (R folds/step). Broadcast rows
-                                            # are bit-identical -> the diagonal
-                                            # collapses to plain Q, exactly the
-                                            # causal-severing contract.
-                                            _abl_row = apply_pred_ablation(
-                                                _p_rows[int(_actcond_last_act[i])],
-                                                _gsp_eval_ablate_pred,
-                                                _pred_ablation_rng,
-                                                _pred_frozen_mean_state,
-                                            )
-                                            _p_rows = np.tile(
-                                                np.asarray(_abl_row,
-                                                           dtype=np.float32),
-                                                (_actcond_n, 1))
                                         _actcond_preds[i] = _p_rows
+                                    _actcond_raw_preds = _actcond_preds.copy()
+                                    if _gsp_eval_ablate_pred != 'none' and not _in_stats_warmup:
+                                        # Ablate ONCE per step over the (R, K)
+                                        # realized-action rows (each robot's
+                                        # row at its LAST chosen action, init
+                                        # 0), then broadcast each robot's
+                                        # ablated vector to all N rows: rows
+                                        # are bit-identical, so the diagonal
+                                        # collapses to plain Q — the causal-
+                                        # severing contract.
+                                        _abl, _pred_ablation_applied = _ablate_step(
+                                            _actcond_preds[np.arange(Utility.params['num_robots']),
+                                                           _actcond_last_act].copy())
+                                        _actcond_preds[:] = np.asarray(
+                                            _abl, dtype=np.float32)[:, None, :]
                                     # [ACTCOND] FIX 4: additive h5 dataset —
                                     # the per-robot (N, K) forecast matrix AS
                                     # STASHED (post row-ablation), basis t
@@ -1617,6 +1777,8 @@ try:
                             # enforced at startup).
                             _trace_clean_gsp = (model.choose_agent_gsp(_gsp_head_args, True)
                                                 if _trace is not None else None)
+                            if _trace_head_input is not None:
+                                _trace_head_input[:] = np.asarray(_gsp_head_args, dtype=np.float64)
                             for i in range(Utility.params['num_robots']):
                                 if _actcond:
                                     # [ACTCOND] next_heading_gsp is set at the
@@ -1635,28 +1797,24 @@ try:
                                 if _trace is not None:
                                     _trace_pred[i] = _as_pred_vec(_trace_clean_gsp, i, _gsp_K)
                                     _trace_noise[i] = _pred_vec.astype(np.float64) - _trace_pred[i]
-                                # M2 eval-time prediction ablation (injection site).
-                                # Applied immediately after next_heading_gsp[i] is set
-                                # and BEFORE make_agent_state consumes it. 'none'
-                                # (default) is a literal identity no-op → bit-exact.
-                                # Deferred during the feature-stats warm-up burn-in
-                                # (stats must reflect the true prediction stream).
-                                if _gsp_eval_ablate_pred != 'none' and not _in_stats_warmup:
-                                    next_heading_gsp[i] = apply_pred_ablation(
-                                        next_heading_gsp[i], _gsp_eval_ablate_pred,
-                                        _pred_ablation_rng, _pred_frozen_mean_state,
-                                    )
+                        # M2 eval-time prediction ablation: once per step over
+                        # all robots' predictions, after every robot's
+                        # next_heading_gsp row is set and BEFORE make_agent_state
+                        # consumes it. Deferred during the feature-stats warm-up
+                        # burn-in (stats must reflect the true prediction stream).
+                        # The actcond path ablates its forecast stack above.
+                        if not _actcond:
+                            _raw_heading_gsp[:] = next_heading_gsp
+                        if _gsp_eval_ablate_pred != 'none' and not _in_stats_warmup and not _actcond:
+                            next_heading_gsp[:], _pred_ablation_applied = _ablate_step(
+                                next_heading_gsp.copy())
                         # print("-------------------------------------------------")
                         # print('[GSP]', next_heading_gsp)
 
-                        # Store GSP Transition — guard by per-robot force magnitude.
-                        # GSP_STORE_FORCE_THRESHOLD concentrates training on samples where
-                        # the robot is actively applying force (top ~25% of samples at
-                        # threshold ~4.0), which multiplies the linear-R² ceiling of the
-                        # prediction problem 3–4× (see
-                        # docs/research/2026-04-13-gsp-ddpg-vs-attention-collapse.md).
-                        # 0.0 = filter disabled (legacy behavior).
-                        force_thr = float(config.get('GSP_STORE_FORCE_THRESHOLD', 0.0))
+                        # stats[i][0] is distance from origin, not force (C-18/C-19);
+                        # thresholds other than 0 are rejected at startup (src/gsp_bans.py).
+                        force_thr = config.get('GSP_STORE_FORCE_THRESHOLD')
+                        force_thr = 0.0 if force_thr is None else float(force_thr)
                         if _goal_logical_done:
                             # GOAL-ENTRY zombie phase: same suppression as
                             # the contact zombie below — the episode is
@@ -1678,8 +1836,8 @@ try:
                             pass
                         elif model.gsp_neighbors:
                             _env_obs_arg = env_observations if _gsp_input_needs_env_obs else None
-                            states, state_prox_flags = model.make_gsp_states(
-                                old_agent_prox_flags, neighbors_old_heading_gsp, True,
+                            states = model.make_gsp_states(
+                                old_agent_prox_flags, neighbors_old_heading_gsp,
                                 env_observations=_env_obs_arg,
                                 payload_state=_payload_state_arg,
                                 self_dynamics=_self_dynamics_arg,
@@ -1878,7 +2036,7 @@ try:
                                 # array is stored as the action field in the replay buffer.
                                 _label_to_store = _multi_label if _multi_label.size > 1 else float(_multi_label[0])
                                 for i in range(Utility.params['num_robots']):
-                                    if np.sum(state_prox_flags[i]) > 0 and stats[i][0] > force_thr:
+                                    if old_agent_prox_flags[i] > 0 and stats[i][0] > force_thr:
                                         if model.gsp_networks['learning_scheme'] == 'attention':
                                             model.store_gsp_transition(states[i], label, 0, 0, 0)
                                             hdf5_writer.record_stored_transition(label, states[i])
@@ -1939,11 +2097,13 @@ try:
                     _actor_env_obs = _restore_splice.apply_early_fuse(_actor_env_obs, _restore_true)
                     _restore_slot = _restore_splice.slot_values(_restore_true)
 
+                    _env_raw_step = [0.0] * Utility.params['num_robots']
                     for i in range(Utility.params['num_robots']):
                         g_knowledge = g_knowledge_all[i]
                         prox_values = env_observations[i][7:]
                         prox_value = np.sum(prox_values)
                         rewards[i] += (-1)*prox_value
+                        _env_raw_step[i] = float(rewards[i][0])
                         # OBSTACLE-CONTACT shared penalty: on a contact step
                         # the SAME value is added to EVERY robot's individual
                         # reward — shared consequence is the whole mechanism
@@ -2120,6 +2280,10 @@ try:
                                                                     phi=sf_phi)
 
                         r.append(rewards[i][0])
+                        if _trace is not None:
+                            _trace.record_reward(time_steps, i, _env_raw_step[i],
+                                                 float(rewards[i][0]) - _env_raw_step[i],
+                                                 float(gsp_reward[i]))
 
                     # --- trajectory-target E2E delayed main-replay store (Bug C Option 1) ---
                     # In E2E mode the head trains ONLY from learn_DDQN_e2e's MSE, so the
@@ -2326,6 +2490,8 @@ try:
                             )
                         _goal_logical_done = True
 
+                    if test_mode and _trace is not None:
+                        _trace_record_learn()
                     if train_mode and config['LEARNING_SCHEME'] != 'None':
                         if time_steps % learn_every == 0:
                             if args.independent_learning:
@@ -2362,12 +2528,7 @@ try:
                             else:
                                 loss = model.learn()
                                 if _trace is not None:
-                                    _trace.record_learn(
-                                        model.networks['learn_step_counter'],
-                                        -1 if _trace_gsp_attempts is None
-                                        else model.gsp_networks['learn_step_counter'],
-                                        -1 if _trace_gsp_attempts is None
-                                        else _trace_gsp_attempts.count)
+                                    _trace_record_learn()
                                 if isinstance(loss, tuple):
                                     loss = loss[0]
                                 gsp_step_loss = getattr(model, "last_gsp_loss", None)
@@ -2444,7 +2605,7 @@ try:
                                     time.time() - episode_start_time, robot_x_pos, robot_y_pos, robot_angle,
                                     robot_failures, com_X_poses=com_X_poses, com_Y_poses=com_Y_poses,
                                     gsp_target=gsp_target_per_robot, gsp_squared_error=gsp_squared_error,
-                                    gsp_obs=gsp_obs_per_robot)
+                                    gsp_obs=gsp_obs_per_robot, env_rewards_raw=_env_raw_step)
 
                     # Populate diagnostics pools from the live training loop.
                     # See docs/specs/2026-04-17-diagnostics-instrumentation.md.
@@ -2799,11 +2960,13 @@ try:
                                 _json_ckpt.dump(idx, open(idx_path, 'w'))
                             except Exception as _e:
                                 log.warning(f'GSP checkpoint save failed at ep {ep_counter}: {_e}')
+                        if _offset_meter is not None:
+                            log.info(_offset_meter.end_episode())
                         if _trace is not None:
                             if _trace.episode != ep_counter:
                                 raise RuntimeError(
                                     f"INSTRUMENT_TRACE episode {_trace.episode} != ep_counter {ep_counter}")
-                            _trace.close()
+                            _trace.close(weights_digest=_trace_weights_digest())
                         ep_counter += 1
 
                         # Send acknowledgment

@@ -107,10 +107,12 @@ TEST_PLAN = {
 
 
 def make_config(exp_name, gsp, neighbors, num_obstacles, use_gate, gate_curriculum,
-                use_prisms, port, num_episodes, test=False, model_num=490,
+                use_prisms, port, num_episodes, test=False, model_num=None,
                 recurrent=False, attention=False,
                 object_shape="cylinder", rod_length=3.0, rod_width=0.5,
                 constriction_ratio=None):
+    if test and model_num is None:
+        raise ValueError("MODEL_NUM required in test mode")
     return {
         "TEST": test,
         "MODEL_NUM": model_num,
@@ -362,53 +364,24 @@ def generate_argos_xml(config):
         raise RuntimeError(f"generate_argos.py failed: {result.stderr}")
 
 
+CHECKPOINT_EVERY = 10
+
+
+def last_saved_episode(num_episodes, every=CHECKPOINT_EVERY):
+    if num_episodes < 1:
+        raise ValueError(f"num_episodes must be >= 1, got {num_episodes}")
+    return ((num_episodes - 1) // every) * every
+
+
 def find_best_model(data_dir, models_dir):
-    """Find the model checkpoint with the best 10-episode average reward."""
-    pkl_files = sorted(
-        [f for f in os.listdir(data_dir) if f.endswith(".pkl")],
-        key=lambda x: int(x.replace("Data_Episode_", "").replace(".pkl", ""))
-    )
-    if not pkl_files:
-        return (0, 0.0)
+    raise NotImplementedError("best-of-K selection is banned; pass explicit episodes")
 
-    # Compute 10-episode rolling averages aligned with checkpoint saves
-    episode_rewards = []
-    for f in pkl_files:
-        with open(os.path.join(data_dir, f), "rb") as fh:
-            data = pickle.load(fh)
-            rewards = data.get("reward", data.get("rewards", [0]))
-            if isinstance(rewards, list) and rewards and isinstance(rewards[0], (list, np.ndarray)):
-                total = sum(sum(r) for r in rewards)
-            else:
-                total = np.sum(rewards)
-            episode_rewards.append(total)
 
-    # Checkpoints are saved at episodes 0, 10, 20, ... (every 10 episodes)
-    best_avg = -np.inf
-    best_ep = 0
-    for ep in range(0, len(episode_rewards), 10):
-        window = episode_rewards[ep:ep+10]
-        avg = np.mean(window)
-        if avg > best_avg:
-            best_avg = avg
-            best_ep = ep
-
-    # Verify the checkpoint exists
-    checkpoint_name = f"Episode_{best_ep}"
-    # Check by looking for any file starting with this name in models dir
-    model_files = [f for f in os.listdir(models_dir) if checkpoint_name in f]
-    if not model_files:
-        # Fall back to last checkpoint
-        checkpoints = sorted(
-            [f for f in os.listdir(models_dir)],
-            key=lambda x: int(x.split("_")[-1]) if x.split("_")[-1].isdigit() else 0
-        )
-        if checkpoints:
-            last = checkpoints[-1]
-            best_ep = int(last.split("_")[-1]) if last.split("_")[-1].isdigit() else 0
-            best_avg = np.mean(episode_rewards[max(0, best_ep-9):best_ep+1])
-
-    return best_ep, best_avg
+def require_checkpoint(models_dir, episode):
+    prefix = f"Episode_{episode}_"
+    if not any(f.startswith(prefix) for f in os.listdir(models_dir)):
+        raise FileNotFoundError(f"no checkpoint {prefix}* in {models_dir}")
+    return episode
 
 
 def run_experiment(exp_name, config, test_mode=False, model_path=None):
@@ -572,20 +545,22 @@ def run_train_and_test(train_name):
                 pass
         return {"train": train_name, "status": "TRAIN_ERROR", "error": str(e)}
 
-    # ── FIND BEST MODEL ──
+    # ── EXPLICIT CHECKPOINT ──
     models_dir = os.path.join(PROJECT_ROOT, "rl_code", "Data", train_name, "Models")
-    best_ep, best_avg = find_best_model(data_dir, models_dir)
-    model_rel_path = f"Data/{train_name}/Models/Episode_{best_ep}"
-    print(f"  [BEST]  {train_name} → Episode_{best_ep} (avg reward: {best_avg:.1f})", flush=True)
+    train_episodes = config["NUM_EPISODES"]
+    test_ep = require_checkpoint(models_dir, last_saved_episode(train_episodes))
+    print(f"  TEST checkpoint episode={test_ep} of train_episodes={train_episodes}", flush=True)
+    model_rel_path = f"Data/{train_name}/Models/Episode_{test_ep}"
+    print(f"  [CKPT]  {train_name} → Episode_{test_ep} (explicit)", flush=True)
 
     # ── TEST ──
     test_results = []
     tests = TEST_PLAN.get(train_name, [])
     for test_name, test_obs, test_gate, test_gate_curr, test_prisms, test_port in tests:
-        print(f"  [TEST]  Starting {test_name} (model from Episode_{best_ep})", flush=True)
+        print(f"  [TEST]  Starting {test_name} (model from Episode_{test_ep})", flush=True)
         test_config = make_config(
             test_name, gsp, neighbors, test_obs, test_gate, test_gate_curr, test_prisms,
-            test_port, TEST_EPISODES, test=True, model_num=best_ep,
+            test_port, TEST_EPISODES, test=True, model_num=test_ep,
             recurrent=recurrent, attention=attention,
         )
         try:
@@ -632,7 +607,7 @@ def run_train_and_test(train_name):
         "train": train_name, "status": "DONE",
         "train_episodes": count_episodes(train_name),
         "train_duration": time.time() - train_start,
-        "best_model": f"Episode_{best_ep}", "best_avg_reward": best_avg,
+        "checkpoint": f"Episode_{test_ep}",
         "tests": test_results,
     }
 
@@ -699,14 +674,14 @@ if __name__ == "__main__":
     print(f"FINAL RESULTS — {total_time:.0f}s ({total_time/60:.1f} min)")
     print(f"{'='*70}\n")
 
-    print(f"{'Experiment':<25s} {'Episodes':<10s} {'Best Model':<15s} {'Best Avg Rwd':<14s} {'Duration':<10s}")
-    print(f"{'-'*74}")
+    print(f"{'Experiment':<25s} {'Episodes':<10s} {'Checkpoint':<15s} {'Duration':<10s}")
+    print(f"{'-'*60}")
     for r in sorted(results, key=lambda x: x["train"]):
         if r["status"] == "TRAIN_ERROR":
             print(f"{r['train']:<25s} ERROR: {r.get('error', 'unknown')}")
         else:
-            print(f"{r['train']:<25s} {r['train_episodes']:<10d} {r['best_model']:<15s} "
-                  f"{r['best_avg_reward']:<14.1f} {r['train_duration']:<10.0f}s")
+            print(f"{r['train']:<25s} {r['train_episodes']:<10d} {r['checkpoint']:<15s} "
+                  f"{r['train_duration']:<10.0f}s")
 
     print(f"\n{'Test Results':<30s} {'Episodes':<10s} {'Avg Reward':<14s} {'Duration':<10s}")
     print(f"{'-'*64}")

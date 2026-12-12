@@ -1,47 +1,32 @@
 # Known Non-Determinism
 
-Documents any non-determinism that remains after `DETERMINISM_ENABLED: true` is set.
 Updated alongside `rl_code/src/determinism.py`.
 
-## Status: bit-exact on all tested backends
+## Seeding contract
 
-Verified on PyTorch 2.3.1 / macOS 14 / Apple M-series (MPS), running
-`tests/test_agent/test_determinism.py`.
+`Main.py` requires `SEED` and calls `apply_determinism_settings(SEED, DETERMINISM_ENABLED)`
+before any network is built. Python `random`, NumPy's global RandomState (`SEED + 1`),
+and torch (CPU, CUDA, MPS) are always seeded. `DETERMINISM_ENABLED: true` adds
+`torch.use_deterministic_algorithms(True)`, cuDNN determinism, one ATen thread and
+`CUBLAS_WORKSPACE_CONFIG=:4096:8`. cuBLAS reads that variable when its handle is
+created on the first CUDA matmul, which happens after the call; this is untested on CUDA.
 
-Two independent 10-step training runs with the same seed and
-`DETERMINISM_ENABLED=true` produce **identical** agent parameter tensors
-(`torch.equal()` true for every weight and bias). The unit test asserts this.
+## ARGoS dynamics2d: post-step callback order (fixed by patch)
 
-## CUBLAS workspace env var timing
+Chipmunk (bundled in ARGoS dynamics2d) runs post-step callbacks by iterating a hash
+set keyed on the callback object's pointer (`cpSpaceStep.c`). Gripper lock/unlock
+uses these callbacks, so when several robots grip in the same tick the grip
+constraints are added in an order set by heap addresses. On macOS those addresses
+vary between runs with thread/core scheduling, and the solver's constraint order
+changes the payload state by 1-2 float32 ULP; the noise reaches rewards, GSP labels,
+learning and then trajectories.
 
-**Constraint:** `os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"` must be
-set **before** `import torch` in the process entry point. The environment
-variable is read once when the CUDA workspace is initialised; setting it after
-torch is imported has no effect on CUDA.
-
-**Implication for Main.py:** When `DETERMINISM_ENABLED: true` is detected in
-the config, `Main.py` must set the env var at the very top of the file (before
-any torch import), or rely on the launcher script (e.g.
-`run_exp_with_config.sh`) to export it in the shell environment before
-starting the Python process.
-
-For MPS and CPU runs this constraint does not apply — those backends do not
-use the CUBLAS workspace.
+`argos/patches/argos3-chipmunk-poststep-insertion-order.patch` runs the callbacks in
+insertion order. ARGoS must be rebuilt and reinstalled with it on every machine;
+without it `tests/integration/cert/test_determinism_production.py` fails and names
+the earliest diverging array.
 
 ## DataLoader workers
 
-Any `torch.utils.data.DataLoader` constructed while `DETERMINISM_ENABLED=true`
-should use `num_workers=0` to avoid inter-process RNG state divergence. The
-current codebase (RL-CollectiveTransport) does not use DataLoader, so no
-change is needed here. If DataLoader is introduced in future work, enforce
-`num_workers=0` in the DataLoader constructor when `self.determinism_enabled`
-is True.
-
-## MPS-specific notes
-
-`torch.use_deterministic_algorithms(True)` is supported on MPS as of PyTorch
-2.x. Deterministic backward passes through ReLU and Adam optimizer steps
-produce bit-exact outputs on MPS in PyTorch 2.3.1. If a future PyTorch
-version introduces MPS non-determinism for any operation used by this
-codebase, `use_deterministic_algorithms(True)` will raise a `RuntimeError`
-at the offending op, giving a loud failure rather than silent variance.
+The codebase does not use `torch.utils.data.DataLoader`. If one is added, use
+`num_workers=0` when `DETERMINISM_ENABLED` is true.

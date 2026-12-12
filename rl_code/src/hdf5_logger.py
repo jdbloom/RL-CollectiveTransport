@@ -84,6 +84,7 @@ class HDF5Logger:
         rl_ct_branch: Optional[str] = None,
         gsp_rl_branch: Optional[str] = None,
         count_episodes: bool = True,
+        pred_target_shift: Optional[int] = 0,
     ):
         """
         Args:
@@ -107,7 +108,18 @@ class HDF5Logger:
                 the write_episode() hook. Set False for test/eval rollouts so
                 the public counter reflects TRAINING episodes only. Default
                 True preserves backward compatibility for existing callers.
+            pred_target_shift: Rows by which the logged prediction leads the
+                label it predicts. Main.py logs the fresh prediction for
+                Δθ(t→t+1) on the same row as the label Δθ(t-1→t), so it
+                passes 1; the corr attrs pair prediction row r with label
+                row r + shift. None omits the corr attrs (alignment unverified).
         """
+        if pred_target_shift is not None and (
+                isinstance(pred_target_shift, bool) or not isinstance(pred_target_shift, int)
+                or pred_target_shift < 0):
+            raise ValueError(
+                f"pred_target_shift must be None or a non-negative int, got {pred_target_shift!r}")
+        self._pred_target_shift = pred_target_shift
         self.hdf5_path = hdf5_path
         self._count_episodes = bool(count_episodes)
         os.makedirs(os.path.dirname(hdf5_path), exist_ok=True)
@@ -134,6 +146,7 @@ class HDF5Logger:
     def _reset(self):
         """Clear buffers for a new episode."""
         self.reward = []
+        self.reward_env_raw = []
         self.epsilon = []
         self.termination = []
         self.loss = []
@@ -254,9 +267,18 @@ class HDF5Logger:
         run_times, robots_x_poses, robots_y_poses, robot_angles,
         robot_failure, com_X_poses=0, com_Y_poses=0,
         gsp_target=None, gsp_squared_error=None, gsp_obs=None,
+        env_rewards_raw=None,
     ):
-        """Accumulate one timestep of data. Same signature as data_logger.writerow."""
+        """Accumulate one timestep of data. Same signature as data_logger.writerow.
+
+        ``rewards`` is the per-robot reward the learner received (ARM-DEPENDENT: it
+        includes GSP_REWARD_COEF * gsp_reward shaping and any contact/goal rule terms).
+        ``env_rewards_raw`` is the per-robot environment reward + proximity penalty
+        only, identical for IC and GSP arms; see write_episode ``reward_env_raw``.
+        """
         self.reward.append(rewards)
+        if env_rewards_raw is not None:
+            self.reward_env_raw.append(env_rewards_raw)
         self.epsilon.append(epsilons)
         self.termination.append(terminations)
         self.loss.append(losses)
@@ -753,6 +775,20 @@ class HDF5Logger:
             grp.attrs["timesteps"] = timesteps
             grp.attrs["success"] = success
             grp.attrs["reward_per_robot"] = reward_per_robot
+            # reward_env_raw: per episode, the sum over steps of the mean over robots of
+            # (environment reward + per-robot proximity penalty -sum(prox sensors)).
+            # Excludes every learner-side term: GSP_REWARD_COEF * gsp_reward (or its
+            # random-noise control), the obstacle-contact penalty and the goal-entry
+            # bonus. Same formula for IC and GSP arms. The legacy `reward` dataset and
+            # `reward_per_robot` attr are arm-dependent (they include those terms).
+            # Written only when every step recorded env_rewards_raw (Main.py always does).
+            if self.reward_env_raw:
+                if len(self.reward_env_raw) != len(self.reward):
+                    raise RuntimeError(
+                        f"reward_env_raw recorded for {len(self.reward_env_raw)} of "
+                        f"{len(self.reward)} steps")
+                grp.attrs["reward_env_raw"] = float(
+                    np.sum(np.mean(np.array(self.reward_env_raw, dtype=np.float64), axis=1)))
             grp.attrs["gsp_reward_per_robot"] = gsp_per_robot
 
             # OBSTACLE-CONTACT rule attrs — present on every episode of an
@@ -840,26 +876,31 @@ class HDF5Logger:
                     # clipped to [-1, 1], so 1e-12 is well below any physical variation.
                     STD_TOL = 1e-12
                     grp.attrs["gsp_output_std"] = pred_std
-                    if pred_arr.size > 1 and pred_std > STD_TOL and target_std > STD_TOL:
-                        mask = np.isfinite(pred_arr) & np.isfinite(target_arr)
-                        if mask.sum() > 1:
-                            corr = float(np.corrcoef(pred_arr[mask], target_arr[mask])[0, 1])
+                    _shift = self._pred_target_shift
+                    if _shift is not None:
+                        _n_steps = len(self.gsp_target)
+                        pred_pair = pred_arr.reshape(_n_steps, -1)[:max(_n_steps - _shift, 0)].ravel()
+                        target_pair = target_arr.reshape(_n_steps, -1)[_shift:].ravel()
+                        if pred_pair.size > 1 and pred_std > STD_TOL and target_std > STD_TOL:
+                            mask = np.isfinite(pred_pair) & np.isfinite(target_pair)
+                            if mask.sum() > 1:
+                                corr = float(np.corrcoef(pred_pair[mask], target_pair[mask])[0, 1])
+                            else:
+                                corr = float("nan")
                         else:
                             corr = float("nan")
-                    else:
-                        corr = float("nan")
-                    # Phase 5 metric cleanup (2026-04-29): the existing name
-                    # `gsp_pred_target_corr` is misleading because pred=future_prox
-                    # (head's training target at horizon=5) but target=delta_theta
-                    # (cylinder's per-step heading change from calculate_gsp_reward).
-                    # These are different physical quantities, so the correlation
-                    # was apples-vs-oranges. The new name `production_pred_vs_deltatheta_corr`
-                    # describes what's actually computed. Both names are written
-                    # during a one-batch migration window; the deprecated alias
-                    # will be removed in a follow-up PR after H-phase5-1 lands.
-                    # See docs/superpowers/plans/2026-04-29-metric-cleanup.md.
-                    grp.attrs["production_pred_vs_deltatheta_corr"] = corr
-                    grp.attrs["gsp_pred_target_corr"] = corr  # DEPRECATED — see above
+                        # Phase 5 metric cleanup (2026-04-29): the existing name
+                        # `gsp_pred_target_corr` is misleading because pred=future_prox
+                        # (head's training target at horizon=5) but target=delta_theta
+                        # (cylinder's per-step heading change from calculate_gsp_reward).
+                        # These are different physical quantities, so the correlation
+                        # was apples-vs-oranges. The new name `production_pred_vs_deltatheta_corr`
+                        # describes what's actually computed. Both names are written
+                        # during a one-batch migration window; the deprecated alias
+                        # will be removed in a follow-up PR after H-phase5-1 lands.
+                        # See docs/superpowers/plans/2026-04-29-metric-cleanup.md.
+                        grp.attrs["production_pred_vs_deltatheta_corr"] = corr
+                        grp.attrs["gsp_pred_target_corr"] = corr  # DEPRECATED — see above
 
             # Phase 4 loss-step correlation diagnostic attrs.
             # gsp_loss_step_corr_mean: mean Pearson r between fresh forward-pass preds

@@ -183,9 +183,9 @@ class TestBuildGKnowledgeAll:
 # ---------------------------------------------------------------------------
 
 try:
-    from rl_code.src.pred_ablation import apply_pred_ablation, RunningMeanState
+    from rl_code.src.pred_ablation import apply_pred_ablation
 except ImportError:  # pragma: no cover - path-dependent import
-    from src.pred_ablation import apply_pred_ablation, RunningMeanState  # type: ignore
+    from src.pred_ablation import apply_pred_ablation  # type: ignore
 
 try:
     import h5py
@@ -201,21 +201,18 @@ class TestPredAblationNoneBitExact:
     @pytest.mark.parametrize("K", (1, 3, 4, 32))
     def test_none_returns_same_object(self, seed, K):
         rng = np.random.default_rng(seed)
-        pred = rng.standard_normal(K).astype(np.float32)
-        state = RunningMeanState()
-        out = apply_pred_ablation(pred, 'none', rng, state)
+        pred = rng.standard_normal((4, K)).astype(np.float32)
+        out = apply_pred_ablation('none', pred, rng, None)
         # Same object identity — the guard for bit-exactness of the default path.
         assert out is pred
-        # And the running-mean accumulator is never touched on the `none` path.
-        assert state.count == 0
 
     def test_none_does_not_advance_shared_rng(self):
         """`none` must not consume the shared rng (so a run that never leaves the
         default path is deterministic regardless of the ablation rng)."""
         rng_a = np.random.default_rng(99)
         rng_b = np.random.default_rng(99)
-        pred = np.array([0.5, -1.5, 2.0], dtype=np.float32)
-        apply_pred_ablation(pred, 'none', rng_a, RunningMeanState())
+        pred = np.array([[0.5], [-1.5], [2.0]], dtype=np.float32)
+        apply_pred_ablation('none', pred, rng_a, None)
         # rng_a must be in the same state as an untouched rng_b.
         assert rng_a.integers(0, 2**31) == rng_b.integers(0, 2**31)
 

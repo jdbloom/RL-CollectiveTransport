@@ -370,7 +370,7 @@ class TestStartupContract:
         i_pred = text.find("model.predict_gsp_actions(")
         window = text[i_pred - 2500:i_pred + 5000]
         # Row-wise eval ablation and the stash write both live at the site.
-        assert "apply_pred_ablation" in window
+        assert "_ablate_step(" in window
         assert "_actcond_preds[i] = _p_rows" in window
 
 
@@ -378,68 +378,66 @@ class TestStartupContract:
 # Review FIX 1 — eval-ablation row identity + baseline fold cardinality
 # ---------------------------------------------------------------------------
 class TestAblationRowIdentity:
-    """The actcond eval ablation applies ONCE per robot per step (fold-stream
-    = realized-action rows only, R folds/step like baseline arms) and
-    broadcasts the single ablated vector to all N rows (bit-identical rows ->
+    """The actcond eval ablation applies ONCE per step over the (R, K)
+    realized-action rows (each robot's row at its last chosen action) and
+    broadcasts each robot's ablated vector to all N rows (bit-identical rows ->
     the diagonal collapses to plain Q)."""
 
-    def _site_ablate(self, agent, p_rows, last_act_i, mode, rng, mean_state):
-        """Mirror of the Main.py FIX 1 predict-site ablation block."""
+    def _site_ablate(self, preds, last_act, mode, rng, history):
+        """Mirror of the Main.py actcond predict-site ablation block."""
         from pred_ablation import apply_pred_ablation
-        abl_row = apply_pred_ablation(
-            p_rows[int(last_act_i)], mode, rng, mean_state)
-        return np.tile(np.asarray(abl_row, dtype=np.float32), (N_ACTIONS, 1))
+        raw = preds[np.arange(preds.shape[0]), last_act].copy()
+        abl = apply_pred_ablation(mode, raw, rng, history.array)
+        history.append(raw)
+        out = preds.copy()
+        out[:] = np.asarray(abl, dtype=np.float32)[:, None, :]
+        return out
 
-    def test_rows_bit_identical_and_fold_count_is_R_per_step(self):
-        from pred_ablation import RunningMeanState
+    def _stack(self, agent, rng_np, n_r):
+        return np.stack([
+            agent.predict_gsp_actions(
+                rng_np.normal(size=agent.gsp_network_input).astype(np.float32),
+                N_ACTIONS).detach().cpu().numpy().astype(np.float32)
+            for _ in range(n_r)])
+
+    @pytest.mark.parametrize("mode", ["frozen_mean", "swap", "time_shuffle"])
+    def test_rows_bit_identical_and_history_is_R_per_step(self, mode):
+        from pred_ablation import PredHistory
         cfg, agent = _engaged_agent()
         rng_np = np.random.default_rng(3)
         abl_rng = np.random.default_rng(0)
-        mean_state = RunningMeanState()
         n_r = 4
+        history = PredHistory(n_r, K)
         last_act = np.zeros(n_r, dtype=int)
         n_steps = 3
         for step in range(n_steps):
+            preds = self._stack(agent, rng_np, n_r)
+            out = self._site_ablate(preds, last_act, mode, abl_rng, history)
             for i in range(n_r):
-                gsp_state = rng_np.normal(
-                    size=agent.gsp_network_input).astype(np.float32)
-                p_rows = agent.predict_gsp_actions(
-                    gsp_state, N_ACTIONS).detach().cpu().numpy().astype(np.float32)
-                p_rows = self._site_ablate(
-                    agent, p_rows, last_act[i], "frozen_mean",
-                    abl_rng, mean_state)
-                # All N rows bit-identical after ablation.
                 for a in range(1, N_ACTIONS):
-                    assert p_rows[a].tobytes() == p_rows[0].tobytes()
-                last_act[i] = int(rng_np.integers(N_ACTIONS))
-            # Accumulator ingests exactly R realized-prediction-shaped
-            # vectors per step — NOT N*R.
-            assert mean_state.count == n_r * (step + 1)
+                    assert out[i, a].tobytes() == out[i, 0].tobytes()
+            last_act = rng_np.integers(N_ACTIONS, size=n_r)
+            assert history.array.shape == (step + 1, n_r, K)
 
     def test_zero_mode_rows_identical_zero(self):
-        from pred_ablation import RunningMeanState
+        from pred_ablation import PredHistory
         cfg, agent = _engaged_agent()
-        p_rows = agent.predict_gsp_actions(
-            np.random.default_rng(5).normal(
-                size=agent.gsp_network_input).astype(np.float32),
-            N_ACTIONS).detach().cpu().numpy().astype(np.float32)
-        out = self._site_ablate(
-            agent, p_rows, 0, "zero",
-            np.random.default_rng(0), RunningMeanState())
-        assert out.shape == (N_ACTIONS, K)
+        preds = self._stack(agent, np.random.default_rng(5), 4)
+        out = self._site_ablate(preds, np.zeros(4, dtype=int), "zero",
+                                np.random.default_rng(0), PredHistory(4, K))
+        assert out.shape == (4, N_ACTIONS, K)
         assert not out.any()
 
     def test_main_predict_site_single_fold_source_contract(self):
         text = _main_text()
         i_pred = text.find("model.predict_gsp_actions(")
         window = text[i_pred:i_pred + 5000]
-        # Single apply_pred_ablation call in the actcond branch (no per-row
-        # loop), fed by the realized-action index, broadcast via np.tile.
-        assert window.count("apply_pred_ablation(") == 1
-        assert "_actcond_last_act[i]" in window
-        assert "np.tile(" in window
-        # The old per-row fold pattern must be gone from the actcond branch.
-        assert "for _a in range(_actcond_n):" not in window
+        # One ablation call per step in the actcond branch, after the per-robot
+        # loop, fed by the realized-action rows, broadcast over the N rows.
+        assert window.count("_ablate_step(") == 1
+        assert "_actcond_last_act]" in window
+        assert "[:, None, :]" in window
+        assert "apply_pred_ablation(" not in window
 
 
 # ---------------------------------------------------------------------------

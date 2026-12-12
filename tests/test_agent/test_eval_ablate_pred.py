@@ -7,8 +7,8 @@ vector according to the mode:
 
     none         -> identity (literal no-op; bit-exactness depends on this)
     zero         -> all-zeros, same shape/dtype
-    shuffle      -> same multiset, order permuted deterministically under a seeded rng
     frozen_mean  -> the running mean of predictions accumulated across the episode
+    swap / time_shuffle / noise -> see tests/test_agent/test_pred_ablation_k1.py
 
 This mirrors the GSP_ZERO_OUT_SIGNAL / GSP_EVAL_ABLATE_NEIGHBORS ablation family:
 the flag is host-side (parsed on the Agent, consumed in Main.py), and the default
@@ -22,7 +22,7 @@ tests/integration/test_golden_t7.py proves the `none` path is a literal identity
 import numpy as np
 import pytest
 
-from src.pred_ablation import apply_pred_ablation, RunningMeanState
+from src.pred_ablation import PredHistory, apply_pred_ablation
 from src.agent import Agent
 
 
@@ -67,123 +67,66 @@ class TestFlagParse:
         )
         assert agent.gsp_eval_ablate_pred == 'none'
 
-    @pytest.mark.parametrize("mode", ['none', 'zero', 'shuffle', 'frozen_mean'])
+    @pytest.mark.parametrize("mode", ['none', 'zero', 'frozen_mean', 'swap', 'time_shuffle', 'noise'])
     def test_flag_picked_up(self, mode):
         agent = _make_agent(GSP_EVAL_ABLATE_PRED=mode)
         assert agent.gsp_eval_ablate_pred == mode
 
 
-# ── Pure helper: apply_pred_ablation ────────────────────────────────────────────
+# ── Pure helper: apply_pred_ablation over the per-step (R, K) array ───────────
 
 class TestNoneIdentity:
     def test_none_returns_same_object(self):
         """`none` must be a LITERAL identity no-op — same object, not a copy.
         Bit-exactness of the default training path depends on this."""
-        pred = np.array([0.3, -0.7, 1.1], dtype=np.float32)
-        rng = np.random.default_rng(0)
-        state = RunningMeanState()
-        out = apply_pred_ablation(pred, 'none', rng, state)
-        assert out is pred  # identical object, no allocation
-
-    def test_none_leaves_running_mean_untouched(self):
-        """`none` must not accumulate into the running-mean state."""
-        pred = np.array([1.0, 2.0], dtype=np.float32)
-        rng = np.random.default_rng(0)
-        state = RunningMeanState()
-        apply_pred_ablation(pred, 'none', rng, state)
-        assert state.count == 0
+        pred = np.array([[0.3, -0.7, 1.1]], dtype=np.float32)
+        out = apply_pred_ablation('none', pred, np.random.default_rng(0), None)
+        assert out is pred
 
 
 class TestZero:
     def test_zero_all_zeros_same_shape_dtype(self):
-        pred = np.array([0.3, -0.7, 1.1], dtype=np.float32)
-        rng = np.random.default_rng(0)
-        out = apply_pred_ablation(pred, 'zero', rng, RunningMeanState())
+        pred = np.array([[0.3, -0.7], [1.1, 2.0]], dtype=np.float32)
+        out = apply_pred_ablation('zero', pred, np.random.default_rng(0), None)
         assert out.shape == pred.shape
         assert out.dtype == pred.dtype
         np.testing.assert_array_equal(out, np.zeros_like(pred))
 
-    def test_zero_does_not_mutate_input(self):
-        pred = np.array([0.3, -0.7, 1.1], dtype=np.float32)
-        orig = pred.copy()
-        apply_pred_ablation(pred, 'zero', np.random.default_rng(0), RunningMeanState())
-        np.testing.assert_array_equal(pred, orig)
-
-
-class TestShuffle:
-    def test_shuffle_same_multiset(self):
-        pred = np.array([0.3, -0.7, 1.1, 4.2, -2.5], dtype=np.float32)
-        rng = np.random.default_rng(123)
-        out = apply_pred_ablation(pred, 'shuffle', rng, RunningMeanState())
-        np.testing.assert_array_equal(np.sort(out), np.sort(pred))
-        assert out.shape == pred.shape
-        assert out.dtype == pred.dtype
-
-    def test_shuffle_changes_order(self):
-        """With a non-degenerate seed the order must actually change."""
-        pred = np.array([0.3, -0.7, 1.1, 4.2, -2.5], dtype=np.float32)
-        rng = np.random.default_rng(123)
-        out = apply_pred_ablation(pred, 'shuffle', rng, RunningMeanState())
-        assert not np.array_equal(out, pred)
-
-    def test_shuffle_deterministic_under_seeded_rng(self):
-        pred = np.array([0.3, -0.7, 1.1, 4.2, -2.5], dtype=np.float32)
-        out_a = apply_pred_ablation(pred, 'shuffle', np.random.default_rng(7),
-                                    RunningMeanState())
-        out_b = apply_pred_ablation(pred, 'shuffle', np.random.default_rng(7),
-                                    RunningMeanState())
-        np.testing.assert_array_equal(out_a, out_b)
-
-    def test_shuffle_does_not_mutate_input(self):
-        pred = np.array([0.3, -0.7, 1.1, 4.2, -2.5], dtype=np.float32)
-        orig = pred.copy()
-        apply_pred_ablation(pred, 'shuffle', np.random.default_rng(7),
-                            RunningMeanState())
-        np.testing.assert_array_equal(pred, orig)
-
 
 class TestFrozenMean:
-    def test_frozen_mean_first_step_returns_itself(self):
-        """First step: running mean == the single sample so far."""
-        pred = np.array([2.0, 4.0], dtype=np.float32)
-        state = RunningMeanState()
-        out = apply_pred_ablation(pred, 'frozen_mean', np.random.default_rng(0), state)
-        np.testing.assert_allclose(out, pred)
-
     def test_frozen_mean_accumulates_across_episode(self):
-        """Every step returns the running mean of ALL predictions seen so far."""
-        state = RunningMeanState()
+        """Each step returns the mean of all EARLIER predictions (pooled over robots);
+        the first step has no history and returns zeros."""
+        hist = PredHistory(2, 2)
         rng = np.random.default_rng(0)
-        p1 = np.array([2.0, 4.0], dtype=np.float32)
-        p2 = np.array([4.0, 8.0], dtype=np.float32)
-        p3 = np.array([6.0, 12.0], dtype=np.float32)
-        out1 = apply_pred_ablation(p1, 'frozen_mean', rng, state)
-        out2 = apply_pred_ablation(p2, 'frozen_mean', rng, state)
-        out3 = apply_pred_ablation(p3, 'frozen_mean', rng, state)
-        np.testing.assert_allclose(out1, [2.0, 4.0])
-        np.testing.assert_allclose(out2, [3.0, 6.0])   # mean of p1,p2
-        np.testing.assert_allclose(out3, [4.0, 8.0])   # mean of p1,p2,p3
+        steps = [np.array([[2.0, 4.0], [4.0, 8.0]], dtype=np.float32),
+                 np.array([[6.0, 12.0], [8.0, 16.0]], dtype=np.float32),
+                 np.array([[9.0, 9.0], [9.0, 9.0]], dtype=np.float32)]
+        outs = []
+        for p in steps:
+            outs.append(apply_pred_ablation('frozen_mean', p, rng, hist.array))
+            hist.append(p)
+        np.testing.assert_array_equal(outs[0], np.zeros((2, 2)))
+        np.testing.assert_allclose(outs[1], [[3.0, 6.0], [3.0, 6.0]])
+        np.testing.assert_allclose(outs[2], [[5.0, 10.0], [5.0, 10.0]])
 
-    def test_frozen_mean_shape_dtype_preserved(self):
-        pred = np.array([2.0, 4.0, 6.0], dtype=np.float32)
-        out = apply_pred_ablation(pred, 'frozen_mean', np.random.default_rng(0),
-                                  RunningMeanState())
-        assert out.shape == pred.shape
-        assert out.dtype == pred.dtype
-
-    def test_frozen_mean_reset_state_starts_fresh(self):
-        """A fresh RunningMeanState (per-episode reset) does not carry old samples."""
-        state = RunningMeanState()
-        apply_pred_ablation(np.array([100.0], dtype=np.float32), 'frozen_mean',
-                            np.random.default_rng(0), state)
-        state2 = RunningMeanState()  # simulate episode boundary reset
-        out = apply_pred_ablation(np.array([5.0], dtype=np.float32), 'frozen_mean',
-                                  np.random.default_rng(0), state2)
-        np.testing.assert_allclose(out, [5.0])
+    def test_history_carries_over_within_episode_and_fresh_history_starts_empty(self):
+        """Within an episode the earlier sample sets the mean; a fresh PredHistory
+        (per-episode reset) carries nothing from the previous episode."""
+        live = np.array([[5.0]], dtype=np.float32)
+        rng = np.random.default_rng(0)
+        hist = PredHistory(1, 1)
+        hist.append(np.array([[100.0]]))
+        np.testing.assert_allclose(
+            apply_pred_ablation('frozen_mean', live, rng, hist.array), [[100.0]])
+        fresh = PredHistory(1, 1)
+        assert fresh.array.shape == (0, 1, 1)
+        np.testing.assert_array_equal(
+            apply_pred_ablation('frozen_mean', live, rng, fresh.array), [[0.0]])
 
 
 class TestUnknownMode:
     def test_unknown_mode_raises(self):
         with pytest.raises(ValueError):
-            apply_pred_ablation(np.array([1.0], dtype=np.float32), 'bogus',
-                                np.random.default_rng(0), RunningMeanState())
+            apply_pred_ablation('bogus', np.array([[1.0]], dtype=np.float32),
+                                np.random.default_rng(0), None)

@@ -1,0 +1,73 @@
+--- a/src/plugins/simulator/physics_engines/dynamics2d/chipmunk-physics/src/cpSpaceStep.c
++++ b/src/plugins/simulator/physics_engines/dynamics2d/chipmunk-physics/src/cpSpaceStep.c
+@@ -31,6 +31,7 @@
+ 	cpPostStepFunc func;
+ 	void *obj;
+ 	void *data;
++	size_t seq;
+ } cpPostStepCallback;
+ 
+ static cpBool
+@@ -39,10 +40,11 @@
+ }
+ 
+ static void *
+-postStepFuncSetTrans(cpPostStepCallback *callback, void *ignored)
++postStepFuncSetTrans(cpPostStepCallback *callback, void *seq)
+ {
+ 	cpPostStepCallback *value = (cpPostStepCallback *)cpcalloc(1, sizeof(cpPostStepCallback));
+ 	(*value) = (*callback);
++	value->seq = (size_t)seq;
+ 	
+ 	return value;
+ }
+@@ -58,8 +60,10 @@
+ 		space->postStepCallbacks = cpHashSetNew(0, (cpHashSetEqlFunc)postStepFuncSetEql);
+ 	}
+ 	
+-	cpPostStepCallback callback = {func, obj, data};
+-	cpHashSetInsert(space->postStepCallbacks, (cpHashValue)(size_t)obj, &callback, NULL, (cpHashSetTransFunc)postStepFuncSetTrans);
++	// The set's size before insertion is this callback's insertion index (trans runs only for new entries).
++	cpPostStepCallback callback = {func, obj, data, 0};
++	void *seq = (void *)(size_t)cpHashSetCount(space->postStepCallbacks);
++	cpHashSetInsert(space->postStepCallbacks, (cpHashValue)(size_t)obj, &callback, seq, (cpHashSetTransFunc)postStepFuncSetTrans);
+ }
+ 
+ void *
+@@ -79,17 +83,35 @@
+ {
+ 	callback->func(space, callback->obj, callback->data);
+ 	cpfree(callback);
++}
++
++static void
++collectPostStep(cpPostStepCallback *callback, cpArray *arr)
++{
++	cpArrayPush(arr, callback);
++}
++
++static int
++postStepSeqCmp(const void *a, const void *b)
++{
++	size_t x = (*(cpPostStepCallback *const *)a)->seq, y = (*(cpPostStepCallback *const *)b)->seq;
++	return (x > y) - (x < y);
+ }
+ 
+ static void
+ cpSpaceRunPostStepCallbacks(cpSpace *space)
+ {
+ 	// Loop because post step callbacks may add more post step callbacks directly or indirectly.
++	// Run in insertion order, not hash (pointer) order, so results do not depend on heap addresses.
+ 	while(space->postStepCallbacks){
+ 		cpHashSet *callbacks = space->postStepCallbacks;
+ 		space->postStepCallbacks = NULL;
+ 		
+-		cpHashSetEach(callbacks, (cpHashSetIteratorFunc)cpSpacePostStepCallbackSetIter, space);
++		cpArray *ordered = cpArrayNew(0);
++		cpHashSetEach(callbacks, (cpHashSetIteratorFunc)collectPostStep, ordered);
++		qsort(ordered->arr, ordered->num, sizeof(void *), postStepSeqCmp);
++		for(int i=0; i<ordered->num; i++) cpSpacePostStepCallbackSetIter((cpPostStepCallback *)ordered->arr[i], space);
++		cpArrayFree(ordered);
+ 		cpHashSetFree(callbacks);
+ 	}
+ }

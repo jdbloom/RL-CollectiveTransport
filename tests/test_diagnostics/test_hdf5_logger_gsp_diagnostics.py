@@ -273,3 +273,51 @@ def test_record_gsp_loss_is_optional(tmp_path):
     with h5py.File(path) as f:
         grp = f["episode_0000"]
         assert "gsp_loss" not in grp
+
+
+def _write_lagged_episode(path, shift):
+    rng = np.random.default_rng(0)
+    preds = rng.normal(size=(6, 4))
+    targets = np.vstack([np.zeros((1, 4)), preds[:-1] * 2.0 + 0.5])
+    logger = HDF5Logger(path, pred_target_shift=shift)
+    for t in range(6):
+        kwargs = _base_writerow_kwargs()
+        kwargs["gsp_headings"] = preds[t].tolist()
+        kwargs["gsp_target"] = targets[t].tolist()
+        logger.writerow(**kwargs)
+    logger.write_episode(0)
+    with h5py.File(path) as f:
+        grp = f["episode_0000"]
+        return (float(grp.attrs["production_pred_vs_deltatheta_corr"]),
+                float(grp.attrs["gsp_pred_target_corr"]))
+
+
+def test_corr_pairs_prediction_with_the_label_it_predicts(tmp_path):
+    """Row t carries the fresh prediction for the NEXT label (row t+1): shift=1 pairs them."""
+    aligned, alias = _write_lagged_episode(str(tmp_path / "a.h5"), shift=1)
+    assert aligned == pytest.approx(1.0) and alias == aligned
+    same_row, _ = _write_lagged_episode(str(tmp_path / "b.h5"), shift=0)
+    assert same_row < 0.9
+
+
+def test_pred_target_shift_must_be_non_negative_int(tmp_path):
+    with pytest.raises(ValueError, match="pred_target_shift"):
+        HDF5Logger(str(tmp_path / "c.h5"), pred_target_shift=-1)
+    with pytest.raises(ValueError, match="pred_target_shift"):
+        HDF5Logger(str(tmp_path / "d.h5"), pred_target_shift=True)
+
+
+def test_corr_attrs_omitted_when_shift_is_none(tmp_path):
+    path = str(tmp_path / "e.h5")
+    logger = HDF5Logger(path, pred_target_shift=None)
+    for t in range(4):
+        kwargs = _base_writerow_kwargs()
+        kwargs["gsp_headings"] = [0.1 * t, 0.2, 0.3, 0.4 * t]
+        kwargs["gsp_target"] = [0.2 * t, 0.1, 0.0, 0.3 * t]
+        logger.writerow(**kwargs)
+    logger.write_episode(0)
+    with h5py.File(path) as f:
+        grp = f["episode_0000"]
+        assert "gsp_output_std" in grp.attrs
+        assert "production_pred_vs_deltatheta_corr" not in grp.attrs
+        assert "gsp_pred_target_corr" not in grp.attrs

@@ -1,3 +1,5 @@
+SEED: 42
+
 ##----------------- Actor Parameters -----------------------------
 LEARNING_SCHEME: DDPG
 OPTIONS_PER_ACTION: 3
