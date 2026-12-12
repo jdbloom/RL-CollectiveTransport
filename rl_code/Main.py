@@ -20,6 +20,7 @@ from src.determinism import apply_determinism_settings
 #from python_code.comms_viz import viz
 
 import argparse
+import hashlib
 from collections import namedtuple, deque
 from struct import pack, unpack, Struct
 import numpy as np
@@ -75,6 +76,19 @@ if not isinstance(_determinism_enabled, bool):
     raise ValueError(f"DETERMINISM_ENABLED must be a bool, got {_determinism_enabled!r}")
 apply_determinism_settings(seed=seed, enabled=_determinism_enabled)
 
+if args.best_gsp_ckpt is not None:
+    if not args.test:
+        raise ValueError("best_gsp_ckpt requires test mode (--test)")
+    if not os.path.isfile(args.best_gsp_ckpt):
+        raise FileNotFoundError(f"best_gsp_ckpt {args.best_gsp_ckpt} does not exist")
+if args.test:
+    _model_num = config.get('MODEL_NUM')
+    if _model_num is None:
+        raise ValueError("MODEL_NUM required in test mode")
+    if args.model_path is None:
+        raise ValueError("--model_path required in test mode")
+    if os.path.basename(args.model_path.rstrip('/')) != f"Episode_{_model_num}":
+        raise ValueError(f"MODEL_NUM {_model_num} does not match --model_path {args.model_path}")
 if args.model_path is not None:
     model_file_path = os.path.join(containing_folder, args.model_path)
 learning_scheme = config['LEARNING_SCHEME']
@@ -243,14 +257,43 @@ agent_nn_args = {
 }
 
 
+def _weights_digest(m):
+    # Mirrors the files Actor.save_model writes for the traced configuration
+    # (DQN/DDQN actor, stateless DDPG GSP head), keyed by checkpoint suffix.
+    nets = {m.networks['q_eval'].name: m.networks['q_eval']}
+    if config['GSP']:
+        for key in ('actor', 'target_actor', 'critic', 'target_critic'):
+            net = m.gsp_networks[key]
+            nets[net.name + '_intention'] = net
+    return checkpoint_digest({name: net.state_dict() for name, net in nets.items()})
+
+
+def _log_loaded(m):
+    if m.networks['learning_scheme'] in ('DQN', 'DDQN'):
+        sha = _weights_digest(m)
+    else:
+        sha = 'UNVERIFIED'
+        log.warning("LOADED weights digest unavailable for scheme %s", m.networks['learning_scheme'])
+    log.info("LOADED checkpoint=%s sha=%s", model_file_path, sha)
+
+
+def _log_loaded_head():
+    with open(args.best_gsp_ckpt, 'rb') as fh:
+        sha = hashlib.sha256(fh.read()).hexdigest()
+    log.info("LOADED gsp_head_checkpoint=%s sha=%s (head chosen separately from actor %s)",
+             args.best_gsp_ckpt, sha, model_file_path)
+
+
 if args.independent_learning:
     models = [Agent.Agent(id=i, **agent_nn_args) for i in range(Utility.params['num_robots'])]
     if test_mode:
         [models[i].load_model(model_file_path) for i in range(Utility.params['num_robots'])]
+        _log_loaded(models[0])
         if args.best_gsp_ckpt:
             log.info(f'Loading best GSP-head checkpoint from {args.best_gsp_ckpt}')
             for m in models:
                 m.load_gsp_head_snapshot(args.best_gsp_ckpt)
+            _log_loaded_head()
 else:
     if args.trained_num_robots is not None:
         agent_nn_args['n_agents'] = int(args.trained_num_robots)
@@ -259,9 +302,11 @@ else:
         model = Agent.Agent(id = 0, **agent_nn_args)
     if test_mode:
         model.load_model(model_file_path)
+        _log_loaded(model)
         if args.best_gsp_ckpt:
             log.info(f'Loading best GSP-head checkpoint from {args.best_gsp_ckpt}')
             model.load_gsp_head_snapshot(args.best_gsp_ckpt)
+            _log_loaded_head()
 
 
 # GSP arm identity, logged once where the actor input layout is fixed.
@@ -584,14 +629,7 @@ def _trace_record_learn():
 
 
 def _trace_weights_digest():
-    # Mirrors the files Actor.save_model writes for the traced configuration
-    # (DQN/DDQN actor, stateless DDPG GSP head), keyed by checkpoint suffix.
-    nets = {model.networks['q_eval'].name: model.networks['q_eval']}
-    if config['GSP']:
-        for key in ('actor', 'target_actor', 'critic', 'target_critic'):
-            net = model.gsp_networks[key]
-            nets[net.name + '_intention'] = net
-    return checkpoint_digest({name: net.state_dict() for name, net in nets.items()})
+    return _weights_digest(model)
 
 
 def _as_pred_vec(ctde_gsp, i, k):

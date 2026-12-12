@@ -99,7 +99,9 @@ def run_main(tmp_path):
 
     def _run(overrides: dict, episodes: int = 2, seed: int = 2000,
              test: bool = False, model_num: int | None = None,
-             model_dir: Path | None = None) -> RunResult:
+             model_dir: Path | None = None,
+             extra_args: list | None = None,
+             path_model_num: int | None = None) -> RunResult:
         with open(BASE_GATE) as f:
             config = yaml.safe_load(f)
         config["EPISODE_TIME"] = TEST_EPISODE_TIME
@@ -135,7 +137,10 @@ def run_main(tmp_path):
             if model_num is not None:
                 if model_dir is None:
                     raise ValueError("model_dir is required when model_num is given")
-                main_args += ["--model_path", str(Path(model_dir) / f"Episode_{model_num}")]
+                path_num = model_num if path_model_num is None else path_model_num
+                main_args += ["--model_path", str(Path(model_dir) / f"Episode_{path_num}")]
+
+        main_args += [] if extra_args is None else list(extra_args)
 
         py_log = run_dir / "python_log.txt"
         with open(run_dir / "argos_out.txt", "w") as argos_out, \
