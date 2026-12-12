@@ -12,6 +12,7 @@ import traceback
 from pathlib import Path
 
 import numpy as np
+import torch
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "rl_code"))
@@ -19,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "rl_code"))
 from scripts.cert.launch import launch  # noqa: E402
 from scripts.cert.probe_dataset import OBS_DIM, gsp_label  # noqa: E402
 from src.actor_layout import actor_input_layout  # noqa: E402
+from src.instrument_trace import checkpoint_digest  # noqa: E402
 
 ARM = "GSP-N"
 OFFSET = 1000
@@ -28,15 +30,26 @@ FINAL_POINT = 290
 EVAL_EPISODES = 5
 EVAL_SEED_STRIDE = 1000
 EVAL_SEED_BASE = 100
-N_SEEDS = 3
+SEEDS = (2000, 2001, 2002)
+TRAIN_EPISODES = 300
+MIN_BOOT = 1000
 MIN_BEATING = 2
 MIN_EPISODES = 2
 BOOT_SEED = 1
 TIMEOUT_PER_EPISODE_S = 3600
 FAIL_MESSAGE = f"offset {OFFSET} starves the head"
+PRIMARY_FAIL = ("FAIL expected by construction: persistence (R\u00b2\u22480.98) is an oracle the "
+                "robots never observe; see secondary for whether the head learns")
+PRIMARY_LABEL = "primary (pre-registered): head beats constant-mean AND persistence"
+SECONDARY_LABEL = ("secondary (added before trained data; persistence R\u00b2\u22480.98 makes "
+                   "primary uninformative)")
+PRE_REGISTERED = "PRE-REGISTERED"
+NOT_PRE_REGISTERED = "NOT PRE-REGISTERED"
+STATS_SUFFIX = "_feature_stats.npz"
+HEAD_PREFIX = "actor_"
 GSP_SLOT = (OBS_DIM, OBS_DIM + 1)
 HEAD_UPDATES = re.compile(r"GSP offset=(\d+) head_updates_per_episode=(\d+) attempts=(\d+)")
-LEARN_STEPS = re.compile(r"steps: (\d+)")
+LEARN_STEPS = re.compile(r"^Agent \d+ reward \S+ epsilon:\S+ steps: (\d+)$", re.MULTILINE)
 POOL_META = ("arm", "episode_time", "config")
 DIFFS = ("head_minus_const", "head_minus_persist")
 
@@ -89,14 +102,32 @@ def _check_eval(tr: dict, name: str):
         raise ValueError(f"{name}: consumed prediction differs from the clean head output")
 
 
-def _episode_rows(tr: dict, name: str):
+def _unique_map(keys, values, what: str, name: str) -> dict:
+    out = dict(zip(keys, values))
+    if len(out) != len(keys):
+        raise ValueError(f"{name}: duplicate {what} rows")
+    return out
+
+
+def _episode_rows(tr: dict, name: str, episode_time: int):
     _check_eval(tr, name)
-    theta = dict(zip(tr["env_step"].tolist(), tr["obj_heading"].tolist()))
-    pred = {(int(s), int(i)): float(p[0])
-            for s, i, p in zip(tr["step"], tr["robot"], tr["gsp_pred"])}
+    if tr["env_step"].size == 0:
+        raise ValueError(f"{name}: no env rows")
+    theta = _unique_map(tr["env_step"].tolist(), tr["obj_heading"].tolist(), "env_step", name)
+    pred = _unique_map([(int(s), int(i)) for s, i in zip(tr["step"], tr["robot"])],
+                       [float(p[0]) for p in tr["gsp_pred"]], "(step, robot) act", name)
     n_robots = int(tr["robot"].max()) + 1
+    last = int(tr["step"].max())
+    if last > episode_time:
+        raise ValueError(f"{name}: act step {last} > EPISODE_TIME {episode_time}")
+    if max(theta) != last:
+        raise ValueError(f"{name}: last env row {max(theta)} != last act step {last}")
+    if last < episode_time:
+        print(f"EARLY END {name}: last act step {last} < EPISODE_TIME {episode_time}; "
+              f"final transition kept (Main records env row {last} before the loop exits)",
+              file=sys.stderr)
     rows, y_steps, spread = [], [], []
-    for s in range(2, int(tr["step"].max()) + 1):
+    for s in range(2, last + 1):
         for t in (s - 2, s - 1, s):
             if t not in theta:
                 raise ValueError(f"{name}: act step {s} has no env row {t}")
@@ -111,17 +142,17 @@ def _episode_rows(tr: dict, name: str):
             rows.append((p, y, persist))
         y_steps.append(y)
         spread.append(float(np.std(preds)))
-    return rows, y_steps, spread
+    return rows, y_steps, spread, last
 
 
-def head_dataset(trace_dirs) -> dict:
+def head_dataset(trace_dirs, episode_time: int) -> dict:
     """Act row s carries P_{s-1}, which predicts y_{s-1} = label(theta_{s-1} -> theta_s).
     Persistence is y_{s-2}; act step 1 (no prediction, no persistence) is dropped."""
-    pred, y, persist, groups, y_steps, spread = [], [], [], [], [], []
+    pred, y, persist, groups, y_steps, spread, lengths = [], [], [], [], [], [], []
     episode = 0
     for trace_dir in trace_dirs:
         for f in _episode_files(trace_dir):
-            rows, ys, sp = _episode_rows(dict(np.load(f)), str(f))
+            rows, ys, sp, last = _episode_rows(dict(np.load(f)), str(f), episode_time)
             for p, label, q in rows:
                 pred.append(p)
                 y.append(label)
@@ -129,13 +160,16 @@ def head_dataset(trace_dirs) -> dict:
                 groups.append(episode)
             y_steps.extend(ys)
             spread.extend(sp)
+            lengths.append(last)
             episode += 1
     return {"pred": np.asarray(pred, dtype=np.float64),
             "y": np.asarray(y, dtype=np.float64),
             "persist": np.asarray(persist, dtype=np.float64),
             "groups": np.asarray(groups, dtype=np.int64),
             "y_steps": np.asarray(y_steps, dtype=np.float64),
-            "robot_spread": np.asarray(spread, dtype=np.float64)}
+            "robot_spread": np.asarray(spread, dtype=np.float64),
+            "episode_len": np.asarray(lengths, dtype=np.int64),
+            "episode_time": int(episode_time)}
 
 
 def _r2(sums, col):
@@ -144,6 +178,9 @@ def _r2(sums, col):
 
 
 def head_skill_metrics(data: dict, n_boot: int) -> dict:
+    """Bootstrap resamples whole episodes with each episode's LOEO constant held fixed: the
+    constant is a held-out prediction like the head's, and the CI is over evaluation episodes,
+    not over refits."""
     y, groups = data["y"], data["groups"]
     episodes, idx = np.unique(groups, return_inverse=True)
     if episodes.size < MIN_EPISODES:
@@ -172,6 +209,7 @@ def head_skill_metrics(data: dict, n_boot: int) -> dict:
     out["saturated_frac"] = float(np.mean(np.abs(data["y_steps"]) >= 1.0))
     out["robot_spread_mean"] = float(np.mean(data["robot_spread"]))
     out["robot_identical_frac"] = float(np.mean(data["robot_spread"] == 0.0))
+    out["n_early_end"] = int(np.sum(data["episode_len"] < data["episode_time"]))
     return out
 
 
@@ -187,23 +225,37 @@ def point_status(metrics, n_crashed: int, n_episodes: int) -> dict:
     return {"status": "INVALID" if reasons else "VALID", "reasons": reasons}
 
 
-def verdict12(final: dict) -> dict:
+def _verdict(final: dict, diffs, label: str, fail_message: str, design: bool) -> dict:
     """final: {seed: {"metrics", "n_crashed", "n_episodes"}} at eval point 290."""
-    if len(final) != N_SEEDS:
-        raise ValueError(f"pre-registered verdict needs {N_SEEDS} seeds, got {len(final)}")
+    given = sorted(int(seed) for seed in final)
+    if design and given != list(SEEDS):
+        raise ValueError(f"pre-registered verdict needs seeds {list(SEEDS)}, got {given}")
     seeds, flagged = {}, []
-    for seed, point in sorted(final.items()):
+    for seed, point in sorted(final.items(), key=lambda x: int(x[0])):
         status = point_status(point["metrics"], point["n_crashed"], point["n_episodes"])
         beats = status["status"] == "VALID" and all(
             point["metrics"][d]["point"] > 0 and point["metrics"][d]["ci_low"] > 0
-            for d in DIFFS)
+            for d in diffs)
         if status["status"] == "INVALID":
             flagged.append(str(seed))
         seeds[str(seed)] = {**status, "beats": bool(beats)}
     n_beating = sum(s["beats"] for s in seeds.values())
-    passed = n_beating >= MIN_BEATING
-    return {"verdict": "PASS" if passed else "FAIL", "n_beating": n_beating,
-            "message": "" if passed else FAIL_MESSAGE, "flagged": flagged, "seeds": seeds}
+    if not design:
+        verdict, message = NOT_PRE_REGISTERED, "design check off: no verdict"
+    elif n_beating >= MIN_BEATING:
+        verdict, message = "PASS", ""
+    else:
+        verdict, message = "FAIL", fail_message
+    return {"label": label, "verdict": verdict, "n_beating": n_beating, "message": message,
+            "flagged": flagged, "seeds": seeds}
+
+
+def verdict12(final: dict, design: bool = True) -> dict:
+    return _verdict(final, DIFFS, PRIMARY_LABEL, PRIMARY_FAIL, design)
+
+
+def verdict12_secondary(final: dict, design: bool = True) -> dict:
+    return _verdict(final, ("head_minus_const",), SECONDARY_LABEL, FAIL_MESSAGE, design)
 
 
 def train(out: Path, base: dict, seed: int, episodes: int, episode_time: int | None) -> dict:
@@ -230,10 +282,50 @@ def train(out: Path, base: dict, seed: int, episodes: int, episode_time: int | N
             "seconds": seconds, "seconds_per_episode": seconds / episodes}
 
 
+def _train_seed(model_dir: Path) -> int:
+    cfg = Path(model_dir).parent / "agent_config.yml"
+    if not cfg.exists():
+        raise ValueError(f"no train run metadata {cfg}")
+    meta = yaml.safe_load(cfg.read_text())
+    if meta["TEST"] is not False:
+        raise ValueError(f"{cfg}: not a training run (TEST={meta['TEST']!r})")
+    return int(meta["SEED"])
+
+
+def checkpoint_digests(model_dir: Path, model_num: int):
+    prefix = f"Episode_{model_num}_"
+    files = sorted(p for p in Path(model_dir).glob(prefix + "*")
+                   if not p.name.endswith(STATS_SUFFIX))
+    if not files:
+        raise ValueError(f"no checkpoint {prefix}* in {model_dir}")
+    heads = [p for p in files if p.name[len(prefix):].startswith(HEAD_PREFIX)]
+    if len(heads) != 1:
+        raise ValueError(f"expected one GSP head file {prefix}{HEAD_PREFIX}* in {model_dir}, "
+                         f"got {[p.name for p in heads]}")
+    full = checkpoint_digest({p.name[len(prefix):]: torch.load(p, map_location="cpu")
+                              for p in files})
+    head = checkpoint_digest({"actor": torch.load(heads[0], map_location="cpu")})
+    return full, head
+
+
+def _check_provenance(run, full: str, head: str):
+    weights = set(run.trace["weights_digest"].tolist())
+    if weights != {full}:
+        raise ValueError(f"{run.run_dir}: trace weights digest {weights} != checkpoint {full}")
+    heads = set(run.trace["gsp_head_digest"].tolist())
+    if heads != {head}:
+        raise ValueError(f"{run.run_dir}: trace GSP head digest {heads} != checkpoint head "
+                         f"{head}")
+
+
 def evaluate(out: Path, base: dict, seed: int, model_dir: Path, model_num: int,
              n_episodes: int, episode_time: int | None) -> dict:
     config = _config(base, episode_time, True)
-    trace_dirs, errors, seconds = [], [], []
+    train_seed = _train_seed(model_dir)
+    if train_seed != seed:
+        raise ValueError(f"{model_dir}: train seed {train_seed} != --seed {seed}")
+    full, head = checkpoint_digests(model_dir, model_num)
+    trace_dirs, eval_seeds, errors, seconds = [], [], [], []
     for k in range(n_episodes):
         start = time.monotonic()
         try:
@@ -247,29 +339,74 @@ def evaluate(out: Path, base: dict, seed: int, model_dir: Path, model_num: int,
             continue
         if not run.trace or not run.trace["test_mode"].all():
             raise RuntimeError(f"{run.run_dir}: no test-mode trace from a finished run")
+        _check_provenance(run, full, head)
         seconds.append(time.monotonic() - start)
         trace_dirs.append(str((run.run_dir / "trace").relative_to(out)))
-    return {"arm": ARM, "seed": seed, "model_dir": str(model_dir), "model_num": model_num,
+        eval_seeds.append(eval_seed(seed, k))
+    return {"arm": ARM, "seed": seed, "train_seed": train_seed, "model_dir": str(model_dir),
+            "model_num": model_num, "checkpoint_digest": full, "checkpoint_head_digest": head,
             "episode_time": int(config["EPISODE_TIME"]), "n_episodes": n_episodes,
             "n_crashed": len(errors), "errors": errors, "trace_dirs": trace_dirs,
-            "seconds_per_episode": seconds}
+            "eval_seeds": eval_seeds, "seconds_per_episode": seconds}
 
 
-def report(eval_dirs, train_dirs, n_boot: int) -> dict:
+def _check_design(summaries, trains):
+    seeds = sorted({s["seed"] for _, s in summaries})
+    if seeds != list(SEEDS):
+        raise ValueError(f"pre-registered design needs seeds {list(SEEDS)}, got {seeds}")
+    for seed in SEEDS:
+        points = sorted(s["model_num"] for _, s in summaries if s["seed"] == seed)
+        if points != list(EVAL_POINTS):
+            raise ValueError(f"seed {seed}: eval points {points} != pre-registered "
+                             f"{list(EVAL_POINTS)}")
+    for d, s in summaries:
+        if s["n_episodes"] != EVAL_EPISODES:
+            raise ValueError(f"{d}: {s['n_episodes']} episodes, pre-registered design needs "
+                             f"{EVAL_EPISODES} episodes")
+    by_seed = {t["seed"]: t for t in trains}
+    if len(trains) != len(SEEDS) or sorted(by_seed) != list(SEEDS):
+        raise ValueError(f"pre-registered design needs one train run per seed {list(SEEDS)}, "
+                         f"got {[t['seed'] for t in trains]}")
+    for t in trains:
+        if t["offset"] != OFFSET:
+            raise ValueError(f"train seed {t['seed']}: offset {t['offset']} != {OFFSET}")
+        if t["episodes"] != TRAIN_EPISODES:
+            raise ValueError(f"train seed {t['seed']}: {t['episodes']} episodes, pre-registered "
+                             f"design needs {TRAIN_EPISODES} episodes")
+    for d, s in summaries:
+        run_dir = by_seed[s["seed"]]["path"]
+        if s["train_seed"] != s["seed"] or str(Path(s["model_dir"]).parent.resolve()) != run_dir:
+            raise ValueError(f"{d}: model_dir {s['model_dir']} is not seed {s['seed']}'s train "
+                             f"run {run_dir}")
+
+
+def report(eval_dirs, train_dirs, n_boot: int, design: bool = True) -> dict:
     summaries = [(Path(d), json.loads((Path(d) / "eval.json").read_text())) for d in eval_dirs]
+    trains = [json.loads((Path(d) / "train.json").read_text()) for d in train_dirs]
+    for d, t in zip(train_dirs, trains):
+        t["path"] = str((Path(d) / t["run_dir"]).resolve())
     for field in POOL_META:
         values = {json.dumps(s[field]) for _, s in summaries}
         if len(values) != 1:
             raise ValueError(f"eval runs disagree on {field}: {sorted(values)}")
-    curves, seen = {}, set()
-    for d, s in sorted(summaries, key=lambda x: (x[1]["seed"], x[1]["model_num"])):
+    seen = set()
+    for d, s in summaries:
         key = (s["seed"], s["model_num"])
         if key in seen:
             raise ValueError(f"duplicate eval point seed={key[0]} model_num={key[1]}")
         seen.add(key)
+        if len(s["trace_dirs"]) != s["n_episodes"] - s["n_crashed"]:
+            raise ValueError(f"{d}: {len(s['trace_dirs'])} trace dirs for {s['n_episodes']} "
+                             f"episodes with {s['n_crashed']} crashed")
+    if design:
+        _check_design(summaries, trains)
+    episode_time = int(summaries[0][1]["episode_time"])
+    curves = {}
+    for d, s in sorted(summaries, key=lambda x: (x[1]["seed"], x[1]["model_num"])):
         metrics = None
         if s["n_crashed"] == 0:
-            metrics = head_skill_metrics(head_dataset([d / t for t in s["trace_dirs"]]), n_boot)
+            data = head_dataset([d / t for t in s["trace_dirs"]], episode_time)
+            metrics = head_skill_metrics(data, n_boot)
         curves.setdefault(str(s["seed"]), []).append({
             "model_num": s["model_num"], "n_crashed": s["n_crashed"],
             "n_episodes": s["n_episodes"], "metrics": metrics,
@@ -279,15 +416,12 @@ def report(eval_dirs, train_dirs, n_boot: int) -> dict:
     for seed, points in curves.items():
         at = [p for p in points if p["model_num"] == FINAL_POINT]
         final[seed] = at[0] if at else {"metrics": None, "n_crashed": 0, "n_episodes": 0}
-    if len(final) == N_SEEDS:
-        result = verdict12(final)
-    else:
-        result = {"verdict": "NOT_EVALUATED",
-                  "reason": f"pre-registered verdict needs {N_SEEDS} seeds, got {len(final)}"}
-    trains = [json.loads((Path(d) / "train.json").read_text()) for d in train_dirs]
-    return {"arm": ARM, "offset": OFFSET, "final_point": FINAL_POINT,
+    return {"design": PRE_REGISTERED if design else NOT_PRE_REGISTERED,
+            "arm": ARM, "offset": OFFSET, "final_point": FINAL_POINT,
             **{f: summaries[0][1][f] for f in POOL_META},
-            "curves": curves, "verdict": result,
+            "curves": curves,
+            "primary": verdict12(final, design),
+            "secondary": verdict12_secondary(final, design),
             "head_updates": {str(t["seed"]): {
                 "per_episode_mean": t["head_updates_per_episode_mean"],
                 "total": t["head_updates_total"], "episodes": t["episodes"],
@@ -311,13 +445,19 @@ def main(argv=None):
     rp.add_argument("--eval", nargs="+", required=True)
     rp.add_argument("--train", nargs="*", default=[])
     rp.add_argument("--n-boot", type=int, required=True)
+    rp.add_argument("--design-check", choices=("on", "off"), default="on",
+                    help="off only for smoke/integration runs; output is NOT PRE-REGISTERED")
     rp.add_argument("--out", required=True)
     a = p.parse_args(argv)
 
     if a.cmd == "report":
-        if a.n_boot < 1000:
-            raise ValueError(f"pre-registered bootstrap needs >= 1000 draws, got {a.n_boot}")
-        Path(a.out).write_text(json.dumps(report(a.eval, a.train, a.n_boot), indent=2))
+        design = a.design_check == "on"
+        if design and not a.train:
+            rp.error("--train is required with --design-check on")
+        if a.n_boot < MIN_BOOT:
+            raise ValueError(f"pre-registered bootstrap needs >= {MIN_BOOT} draws, "
+                             f"got {a.n_boot}")
+        Path(a.out).write_text(json.dumps(report(a.eval, a.train, a.n_boot, design), indent=2))
         return
     with open(a.config) as f:
         base = yaml.safe_load(f)

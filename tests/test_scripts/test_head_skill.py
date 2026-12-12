@@ -4,11 +4,15 @@ import subprocess
 
 import numpy as np
 import pytest
+import torch
+import yaml
 
 from scripts.cert import head_skill
-from scripts.cert.head_skill import (EVAL_POINTS, FAIL_MESSAGE, eval_seed, evaluate,
-                                     head_dataset, head_skill_metrics, head_updates,
-                                     point_status, report, verdict12)
+from scripts.cert.head_skill import (EVAL_POINTS, FAIL_MESSAGE, LEARN_STEPS, PRIMARY_FAIL,
+                                     SECONDARY_LABEL, SEEDS, eval_seed, evaluate, head_dataset,
+                                     head_skill_metrics, head_updates, main, point_status,
+                                     report, verdict12, verdict12_secondary)
+from scripts.cert.launch import RunResult
 from src.instrument_trace import TraceWriter
 
 R, T, SLOT = 4, 12, slice(31, 32)
@@ -24,16 +28,21 @@ def _label(old_deg, new_deg):
     return float(np.clip(math.radians(d) * 100, -1, 1))
 
 
-def _write_episode(writer, theta, pred_of, test_mode=True, noise=0.0, used_of=None):
-    for t in range(T + 1):
+def _write_episode(writer, theta, pred_of, test_mode=True, noise=0.0, used_of=None, steps=T,
+                   dup_env=None, dup_act=None):
+    for t in range(steps + 1):
         writer.record_env(t, theta[t], np.zeros(R), np.zeros((R, 24)), np.zeros(R),
                           np.zeros((R, 2)), (0.0, 0.0), np.zeros((R, 3)))
-    for s in range(1, T + 1):
+        if t == dup_env:
+            writer.record_env(t, theta[t] + 1.0, np.zeros(R), np.zeros((R, 24)), np.zeros(R),
+                              np.zeros((R, 2)), (0.0, 0.0), np.zeros((R, 3)))
+    for s in range(1, steps + 1):
         for i in range(R):
             pred = np.array([np.nan]) if s == 1 else np.array([pred_of(s, i)])
             used = pred if used_of is None else np.array([used_of(s, i)])
-            writer.record_act(s, i, 1, np.zeros(32), pred, SLOT, test_mode,
-                              np.array([0.0 if s == 1 else noise]), used, "none")
+            for _ in range(2 if (s, i) == dup_act else 1):
+                writer.record_act(s, i, 1, np.zeros(32), pred, SLOT, test_mode,
+                                  np.array([0.0 if s == 1 else noise]), used, "none")
     writer.close()
 
 
@@ -46,7 +55,7 @@ def test_prediction_equal_to_label_gives_r2_one(tmp_path):
     thetas = [_thetas(k) for k in range(3)]
     for th in thetas:
         _write_episode(w, th, _exact(th))
-    d = head_dataset([tmp_path / "trace"])
+    d = head_dataset([tmp_path / "trace"], T)
     n = 3 * (T - 1) * R
     assert d["pred"].shape == d["y"].shape == d["persist"].shape == d["groups"].shape == (n,)
     k = 0
@@ -69,7 +78,7 @@ def test_one_step_late_prediction_equals_persistence(tmp_path):
     for k in range(5):
         th = _thetas(k)
         _write_episode(w, th, lambda s, i, th=th: _label(th[s - 2], th[s - 1]) if s > 1 else 0.0)
-    m = head_skill_metrics(head_dataset([tmp_path / "trace"]), n_boot=200)
+    m = head_skill_metrics(head_dataset([tmp_path / "trace"], T), n_boot=200)
     assert m["head_minus_persist"]["point"] == pytest.approx(0.0, abs=1e-12)
     assert m["r2_head"] < 1.0
 
@@ -78,7 +87,8 @@ def test_constant_baseline_is_leave_one_episode_out_mean():
     groups = np.repeat(np.arange(3), 2)
     y = np.array([0.0, 2.0, 4.0, 6.0, 8.0, 10.0])
     d = {"y": y, "pred": y.copy(), "persist": y.copy(), "groups": groups,
-         "y_steps": y, "robot_spread": np.zeros(6)}
+         "y_steps": y, "robot_spread": np.zeros(6), "episode_len": np.full(3, 3),
+         "episode_time": 3}
     m = head_skill_metrics(d, n_boot=50)
     const = np.array([7, 7, 5, 5, 3, 3], dtype=float)
     sst = ((y - y.mean()) ** 2).sum()
@@ -93,7 +103,7 @@ def test_bootstrap_ci_brackets_point_and_is_reproducible(tmp_path):
         noisy = {(s, i): _label(th[s - 1], th[s]) + rng.normal(scale=0.05)
                  for s in range(2, T + 1) for i in range(R)}
         _write_episode(w, th, lambda s, i, n=noisy: n[(s, i)])
-    d = head_dataset([tmp_path / "trace"])
+    d = head_dataset([tmp_path / "trace"], T)
     a, b = head_skill_metrics(d, n_boot=1000), head_skill_metrics(d, n_boot=1000)
     assert a == b
     for key in ("head_minus_const", "head_minus_persist"):
@@ -108,7 +118,7 @@ def test_saturation_fraction_counts_clipped_steps(tmp_path):
     w = TraceWriter(str(tmp_path / "trace"), T)
     _write_episode(w, th, _exact(th))
     _write_episode(w, th, _exact(th))
-    m = head_skill_metrics(head_dataset([tmp_path / "trace"]), n_boot=10)
+    m = head_skill_metrics(head_dataset([tmp_path / "trace"], T), n_boot=10)
     assert m["saturated_frac"] == pytest.approx(1 / (T - 1))
 
 
@@ -122,7 +132,7 @@ def test_non_eval_trace_fails_loud(tmp_path, kwargs, match):
     th = _thetas(0)
     _write_episode(w, th, _exact(th), **kwargs)
     with pytest.raises(ValueError, match=match):
-        head_dataset([tmp_path / "trace"])
+        head_dataset([tmp_path / "trace"], T)
 
 
 def test_missing_prediction_after_first_step_fails_loud(tmp_path):
@@ -130,7 +140,7 @@ def test_missing_prediction_after_first_step_fails_loud(tmp_path):
     th = _thetas(0)
     _write_episode(w, th, lambda s, i: np.nan if s == 5 else 0.1)
     with pytest.raises(ValueError, match="prediction"):
-        head_dataset([tmp_path / "trace"])
+        head_dataset([tmp_path / "trace"], T)
 
 
 def test_missing_env_row_fails_loud(tmp_path):
@@ -141,14 +151,48 @@ def test_missing_env_row_fails_loud(tmp_path):
                          np.array([0.0]), np.array([0.1]), "none")
     w.close()
     with pytest.raises(ValueError, match="env"):
-        head_dataset([tmp_path / "trace"])
+        head_dataset([tmp_path / "trace"], T)
 
 
 def test_too_few_episodes_fails_loud():
     d = {"y": np.ones(4), "pred": np.ones(4), "persist": np.ones(4),
-         "groups": np.zeros(4, dtype=int), "y_steps": np.ones(1), "robot_spread": np.zeros(1)}
+         "groups": np.zeros(4, dtype=int), "y_steps": np.ones(1), "robot_spread": np.zeros(1),
+         "episode_len": np.array([2]), "episode_time": 2}
     with pytest.raises(ValueError, match="episodes"):
         head_skill_metrics(d, n_boot=10)
+
+
+@pytest.mark.parametrize("dup", [{"dup_env": 4}, {"dup_act": (4, 1)}])
+def test_duplicate_trace_rows_fail_loud(tmp_path, dup):
+    w = TraceWriter(str(tmp_path / "trace"), T)
+    th = _thetas(0)
+    _write_episode(w, th, _exact(th), **dup)
+    with pytest.raises(ValueError, match="duplicate"):
+        head_dataset([tmp_path / "trace"], T)
+
+
+def test_early_ending_episode_keeps_final_transition_and_logs(tmp_path, capsys):
+    w = TraceWriter(str(tmp_path / "trace"), T)
+    th = _thetas(0)
+    _write_episode(w, th, _exact(th), steps=7)
+    _write_episode(w, th, _exact(th))
+    d = head_dataset([tmp_path / "trace"], T)
+    assert d["y"].size == ((7 - 1) + (T - 1)) * R
+    assert d["y"][(7 - 2) * R] == pytest.approx(_label(th[6], th[7]))
+    assert d["episode_len"].tolist() == [7, T]
+    err = capsys.readouterr().err
+    assert "EARLY END" in err and "last act step 7 < EPISODE_TIME 12" in err
+    assert "final transition kept" in err
+    m = head_skill_metrics(d, n_boot=10)
+    assert m["n_early_end"] == 1 and m["r2_head"] == pytest.approx(1.0)
+
+
+def test_act_steps_beyond_episode_time_fail_loud(tmp_path):
+    w = TraceWriter(str(tmp_path / "trace"), T)
+    th = _thetas(0)
+    _write_episode(w, th, _exact(th))
+    with pytest.raises(ValueError, match="EPISODE_TIME"):
+        head_dataset([tmp_path / "trace"], T - 1)
 
 
 def _metrics(dc=0.1, lc=0.05, dp=0.1, lp=0.05):
@@ -160,6 +204,10 @@ def _final(metrics, n_crashed=0):
     return {"metrics": metrics, "n_crashed": n_crashed, "n_episodes": 5}
 
 
+def _three(a, b, c):
+    return dict(zip(SEEDS, (a, b, c)))
+
+
 def test_point_status():
     assert point_status(_metrics(), 0, 5) == {"status": "VALID", "reasons": []}
     assert point_status(_metrics(), 1, 5)["status"] == "INVALID"
@@ -169,16 +217,39 @@ def test_point_status():
 
 
 def test_verdict_pass_two_of_three():
-    v = verdict12({2000: _final(_metrics()), 2001: _final(_metrics()),
-                   2002: _final(_metrics(dp=-0.1))})
+    v = verdict12(_three(_final(_metrics()), _final(_metrics()), _final(_metrics(dp=-0.1))))
     assert v["verdict"] == "PASS" and v["n_beating"] == 2
 
 
-def test_verdict_fail_message():
-    v = verdict12({2000: _final(_metrics()), 2001: _final(_metrics(lc=-0.01)),
-                   2002: _final(_metrics(dp=-0.1))})
+def test_primary_fail_is_reported_as_expected_by_construction():
+    v = verdict12(_three(_final(_metrics()), _final(_metrics(lc=-0.01)),
+                         _final(_metrics(dp=-0.1))))
+    assert v["verdict"] == "FAIL" and v["message"] == PRIMARY_FAIL
+    assert "starves" not in PRIMARY_FAIL and "by construction" in PRIMARY_FAIL
+    assert v["label"].startswith("primary")
+
+
+def test_secondary_ignores_persistence():
+    final = _three(*[_final(_metrics(dp=-1.0, lp=-1.0))] * 3)
+    assert verdict12(final)["verdict"] == "FAIL"
+    v = verdict12_secondary(final)
+    assert v["verdict"] == "PASS" and v["n_beating"] == 3
+    assert v["label"] == SECONDARY_LABEL
+    assert SECONDARY_LABEL == ("secondary (added before trained data; persistence R\u00b2\u22480.98 "
+                               "makes primary uninformative)")
+
+
+def test_secondary_fail_message():
+    v = verdict12_secondary(_three(_final(_metrics()), _final(_metrics(dc=-0.1)),
+                                   _final(_metrics(lc=0.0))))
     assert v["verdict"] == "FAIL" and v["message"] == FAIL_MESSAGE
     assert FAIL_MESSAGE == "offset 1000 starves the head"
+
+
+def test_secondary_invalid_and_nonfinite():
+    v = verdict12_secondary(_three(_final(_metrics()), _final(_metrics(lc=float("nan"))),
+                                   _final(_metrics(), n_crashed=1)))
+    assert v["verdict"] == "FAIL" and v["flagged"] == ["2001", "2002"]
 
 
 @pytest.mark.parametrize("bad", [
@@ -186,13 +257,13 @@ def test_verdict_fail_message():
     _metrics(dc=0.0, lc=0.0),
 ])
 def test_verdict_boundaries_are_strict(bad):
-    v = verdict12({2000: _final(_metrics()), 2001: _final(bad), 2002: _final(bad)})
+    v = verdict12(_three(_final(_metrics()), _final(bad), _final(bad)))
     assert v["verdict"] == "FAIL"
     assert v["seeds"]["2001"]["beats"] is False
 
 
 def test_tiny_positive_margin_beats():
-    v = verdict12({s: _final(_metrics(1e-9, 1e-12, 1e-9, 1e-12)) for s in (1, 2, 3)})
+    v = verdict12(_three(*[_final(_metrics(1e-9, 1e-12, 1e-9, 1e-12))] * 3))
     assert v["verdict"] == "PASS"
 
 
@@ -201,17 +272,26 @@ def test_tiny_positive_margin_beats():
     _final(_metrics(dp=float("-inf"))), _final(None),
 ])
 def test_invalid_final_point_counts_not_beating_and_is_flagged(final):
-    v = verdict12({2000: _final(_metrics()), 2001: _final(_metrics()), 2002: final})
+    v = verdict12(_three(_final(_metrics()), _final(_metrics()), final))
     assert v["verdict"] == "PASS"
     assert v["flagged"] == ["2002"]
     assert v["seeds"]["2002"]["status"] == "INVALID" and v["seeds"]["2002"]["beats"] is False
-    v = verdict12({2000: _final(_metrics()), 2001: final, 2002: final})
+    v = verdict12(_three(_final(_metrics()), final, final))
     assert v["verdict"] == "FAIL" and v["flagged"] == ["2001", "2002"]
 
 
-def test_verdict_requires_three_seeds():
-    with pytest.raises(ValueError, match="3 seeds"):
-        verdict12({2000: _final(_metrics()), 2001: _final(_metrics())})
+@pytest.mark.parametrize("seeds", [(2000, 2001), (2000, 2001, 2005), (1, 2, 3)])
+@pytest.mark.parametrize("fn", [verdict12, verdict12_secondary])
+def test_verdict_requires_the_pre_registered_seeds(fn, seeds):
+    with pytest.raises(ValueError, match="seeds"):
+        fn({s: _final(_metrics()) for s in seeds})
+
+
+@pytest.mark.parametrize("fn", [verdict12, verdict12_secondary])
+def test_design_off_never_emits_pass_or_fail(fn):
+    v = fn({7: _final(_metrics())}, design=False)
+    assert v["verdict"] == "NOT PRE-REGISTERED"
+    assert v["seeds"]["7"]["beats"] is True
 
 
 def test_head_updates_parsed_per_episode():
@@ -225,13 +305,109 @@ def test_head_updates_parsed_per_episode():
         head_updates("nothing", 1000)
 
 
+def test_learn_steps_regex_matches_only_main_agent_line():
+    log = ("diag gsp steps: 999\n"
+           "Agent 0 reward -9484.3 epsilon:0.78 steps: 4483\n"
+           "Agent 3 reward nan epsilon:1.00 steps: 12\n"
+           "head steps: 5\n")
+    assert LEARN_STEPS.findall(log) == ["4483", "12"]
+
+
 def test_eval_points_and_seeds():
     assert EVAL_POINTS == (50, 100, 150, 200, 250, 290)
-    seeds = {eval_seed(s, k) for s in (2000, 2001, 2002) for k in range(5)}
+    assert SEEDS == (2000, 2001, 2002)
+    seeds = {eval_seed(s, k) for s in SEEDS for k in range(5)}
     assert len(seeds) == 15
     assert eval_seed(2000, 0) == 2000100
-    task11 = {s * 1000 + k for s in (2000, 2001, 2002) for k in range(50)}
+    task11 = {s * 1000 + k for s in SEEDS for k in range(50)}
     assert not seeds & task11
+
+
+BASE = {"EPISODE_TIME": T, "GSP": True, "NEIGHBORS": True}
+HEAD_FILE = "actor_0_DDPG_intention"
+
+
+def _checkpoint(tmp_path, seed, model_num, scale=1.0):
+    run = tmp_path / f"train_{seed}" / "cert_run"
+    models = run / "Models"
+    models.mkdir(parents=True)
+    (run / "agent_config.yml").write_text(yaml.safe_dump({"SEED": seed, "TEST": False}))
+    for name in ("DDQN", HEAD_FILE, "target_actor_0_DDPG_intention"):
+        torch.save({"w": torch.full((2,), scale + len(name))}, models / f"Episode_{model_num}_{name}")
+    torch.save({"w": torch.zeros(1)}, models / f"Episode_{model_num + 10}_DDQN")
+    return models
+
+
+def _digests(models, model_num):
+    from src.instrument_trace import checkpoint_digest
+    prefix = f"Episode_{model_num}_"
+    files = sorted(models.glob(prefix + "*"))
+    full = checkpoint_digest({p.name[len(prefix):]: torch.load(p) for p in files})
+    head = checkpoint_digest({"actor": torch.load(models / f"{prefix}{HEAD_FILE}")})
+    return full, head
+
+
+def _fake_launch(digest_models, model_num, calls):
+    full, head = _digests(digest_models, model_num)
+
+    def fake(out, config, episodes, seed, test, mnum, model_dir, *rest):
+        calls.append((config, seed))
+        run_dir = out / f"run_{seed}"
+        w = TraceWriter(str(run_dir / "trace"), T)
+        th = _thetas(seed % 7)
+        _write_episode(w, th, _exact(th))
+        trace = dict(np.load(run_dir / "trace" / "trace_ep0.npz"))
+        trace["weights_digest"] = np.array([full])
+        trace["gsp_head_digest"] = np.array([head] * 3)
+        return RunResult(trace, run_dir / "x.h5", "", model_dir, run_dir)
+    return fake
+
+
+def test_eval_records_provenance(tmp_path, monkeypatch):
+    models = _checkpoint(tmp_path, 2000, 50)
+    calls = []
+    monkeypatch.setattr(head_skill, "launch", _fake_launch(models, 50, calls))
+    out = evaluate(tmp_path / "e", BASE, seed=2000, model_dir=models, model_num=50,
+                   n_episodes=2, episode_time=None)
+    assert [c[1] for c in calls] == [2000100, 2000101]
+    assert all(c[0]["GSP_LEARNING_FREQUENCY"] == 1000 and c[0]["INSTRUMENT_TRACE"]
+               for c in calls)
+    full, head = _digests(models, 50)
+    assert out["train_seed"] == 2000 and out["eval_seeds"] == [2000100, 2000101]
+    assert out["checkpoint_digest"] == full and out["checkpoint_head_digest"] == head
+    assert out["n_crashed"] == 0 and len(out["trace_dirs"]) == 2
+
+
+def test_eval_rejects_checkpoint_of_another_seed(tmp_path, monkeypatch):
+    models = _checkpoint(tmp_path, 2000, 50)
+    monkeypatch.setattr(head_skill, "launch", _fake_launch(models, 50, []))
+    with pytest.raises(ValueError, match="train seed 2000 != --seed 2001"):
+        evaluate(tmp_path / "e", BASE, seed=2001, model_dir=models, model_num=50,
+                 n_episodes=1, episode_time=None)
+
+
+@pytest.mark.parametrize("which", ["weights", "head"])
+def test_eval_rejects_trace_digest_mismatch(tmp_path, monkeypatch, which):
+    models = _checkpoint(tmp_path, 2000, 50)
+    other = _checkpoint(tmp_path / "o", 2000, 50, scale=5.0)
+    fake = _fake_launch(other if which == "weights" else models, 50, [])
+
+    def mixed(*args):
+        run = fake(*args)
+        if which == "head":
+            run.trace["gsp_head_digest"] = np.array(["0" * 64] * 3)
+        return run
+    monkeypatch.setattr(head_skill, "launch", mixed)
+    with pytest.raises(ValueError, match="digest"):
+        evaluate(tmp_path / "e", BASE, seed=2000, model_dir=models, model_num=50,
+                 n_episodes=1, episode_time=None)
+
+
+def test_eval_missing_checkpoint_fails_loud(tmp_path):
+    models = _checkpoint(tmp_path, 2000, 50)
+    with pytest.raises(ValueError, match="Episode_70"):
+        evaluate(tmp_path / "e", BASE, seed=2000, model_dir=models, model_num=70,
+                 n_episodes=1, episode_time=None)
 
 
 @pytest.mark.parametrize("exc", [
@@ -241,60 +417,136 @@ def test_eval_points_and_seeds():
     OSError("no such file"),
 ])
 def test_eval_launch_failures_count_as_crash(tmp_path, monkeypatch, capsys, exc):
-    calls = []
+    models = _checkpoint(tmp_path, 2000, 50)
 
     def fake_launch(*args, **kwargs):
-        calls.append(args)
         raise exc
 
     monkeypatch.setattr(head_skill, "launch", fake_launch)
-    out = evaluate(tmp_path, {"EPISODE_TIME": 10, "GSP": True, "NEIGHBORS": True}, seed=2000,
-                   model_dir=tmp_path, model_num=50, n_episodes=3, episode_time=None)
-    assert [c[3] for c in calls] == [2000100, 2000101, 2000102]
-    assert all(c[1]["GSP_LEARNING_FREQUENCY"] == 1000 and c[1]["INSTRUMENT_TRACE"]
-               for c in calls)
-    assert out["n_crashed"] == 3 and out["trace_dirs"] == []
+    out = evaluate(tmp_path / "e", BASE, seed=2000, model_dir=models, model_num=50,
+                   n_episodes=3, episode_time=None)
+    assert out["n_crashed"] == 3 and out["trace_dirs"] == [] and out["eval_seeds"] == []
+    assert [e["seed"] for e in out["errors"]] == [2000100, 2000101, 2000102]
     assert "EVAL CRASHED" in capsys.readouterr().err
 
 
 def test_non_gsp_n_config_fails_loud(tmp_path):
     with pytest.raises(ValueError, match="GSP-N"):
-        evaluate(tmp_path, {"EPISODE_TIME": 10, "GSP": True, "NEIGHBORS": False}, seed=2000,
+        evaluate(tmp_path, {**BASE, "NEIGHBORS": False}, seed=2000,
                  model_dir=tmp_path, model_num=50, n_episodes=1, episode_time=None)
 
 
-def _eval_dir(tmp_path, name, seed, model_num, trace_dirs, n_crashed=0):
-    d = tmp_path / name
-    d.mkdir()
-    (d / "eval.json").write_text(json.dumps({
-        "arm": "GSP-N", "seed": seed, "model_num": model_num, "episode_time": T,
-        "config": "c.yml", "n_episodes": 5, "n_crashed": n_crashed,
-        "trace_dirs": trace_dirs}))
-    return d
+def _design(tmp_path, seeds=SEEDS, points=EVAL_POINTS, n_episodes=5, crashed=None,
+            train_episodes=300, train_offset=1000):
+    crashed = {} if crashed is None else crashed
+    rng = np.random.default_rng(0)
+    evals, trains = [], []
+    for seed in seeds:
+        tdir = tmp_path / f"train_{seed}"
+        tdir.mkdir()
+        (tdir / "train.json").write_text(json.dumps({
+            "seed": seed, "offset": train_offset, "episodes": train_episodes,
+            "run_dir": "cert_run", "episode_time": T, "actor_learn_steps": 10,
+            "head_updates_total": 1200, "head_updates_per_episode_mean": 4.0}))
+        trains.append(tdir)
+        for p in points:
+            d = tmp_path / f"eval_{seed}_{p}"
+            n_crash = crashed.get((seed, p), 0)
+            traces = []
+            for k in range(n_episodes - n_crash):
+                th = _thetas(1000 * seed + 10 * p + k)
+                noisy = {(s, i): _label(th[s - 1], th[s]) + rng.normal(scale=0.01)
+                         for s in range(2, T + 1) for i in range(R)}
+                _write_episode(TraceWriter(str(d / f"t{k}"), T), th,
+                               lambda s, i, n=noisy: n[(s, i)])
+                traces.append(f"t{k}")
+            (d / "eval.json").write_text(json.dumps({
+                "arm": "GSP-N", "seed": seed, "model_num": p, "episode_time": T,
+                "config": "c.yml", "n_episodes": n_episodes, "n_crashed": n_crash,
+                "trace_dirs": traces, "train_seed": seed,
+                "model_dir": str(tdir / "cert_run" / "Models")}))
+            evals.append(d)
+    return evals, trains
 
 
-def test_report_curves_and_partial_verdict(tmp_path):
-    for k in range(5):
-        th = _thetas(k)
-        w = TraceWriter(str(tmp_path / "e" / f"t{k}"), T)
-        _write_episode(w, th, _exact(th))
-    traces = [f"t{k}" for k in range(5)]
-    d = tmp_path / "e"
-    (d / "eval.json").write_text(json.dumps({
-        "arm": "GSP-N", "seed": 2000, "model_num": 290, "episode_time": T, "config": "c.yml",
-        "n_episodes": 5, "n_crashed": 0, "trace_dirs": traces}))
-    crashed = _eval_dir(tmp_path, "c", 2000, 250, [], n_crashed=5)
-    r = report([d, crashed], [], n_boot=100)
-    pts = {p["model_num"]: p for p in r["curves"]["2000"]}
-    assert pts[290]["status"]["status"] == "VALID"
-    assert pts[290]["metrics"]["r2_head"] == pytest.approx(1.0)
-    assert pts[250]["status"]["status"] == "INVALID" and pts[250]["metrics"] is None
-    assert r["verdict"]["verdict"] == "NOT_EVALUATED"
-    assert "3 seeds" in r["verdict"]["reason"]
+def test_report_design_mode_primary_and_secondary(tmp_path):
+    evals, trains = _design(tmp_path, crashed={(2002, 290): 1})
+    r = report(evals, trains, n_boot=200)
+    assert r["design"] == "PRE-REGISTERED"
+    assert r["primary"]["label"].startswith("primary")
+    assert r["secondary"]["label"] == SECONDARY_LABEL
+    assert r["primary"]["verdict"] == "PASS" and r["secondary"]["verdict"] == "PASS"
+    assert r["primary"]["flagged"] == ["2002"]
+    assert [p["model_num"] for p in r["curves"]["2000"]] == list(EVAL_POINTS)
+    assert r["head_updates"]["2001"]["total"] == 1200
+
+
+@pytest.mark.parametrize("kwargs,match", [
+    ({"n_episodes": 4}, "5 episodes"),
+    ({"points": EVAL_POINTS[:-1]}, "points"),
+    ({"points": EVAL_POINTS + (280,)}, "points"),
+    ({"seeds": (2000, 2001)}, "seeds"),
+    ({"seeds": (2000, 2001, 2005)}, "seeds"),
+    ({"train_episodes": 3}, "300 episodes"),
+    ({"train_offset": 10}, "offset"),
+])
+def test_report_enforces_pre_registered_design(tmp_path, kwargs, match):
+    evals, trains = _design(tmp_path, **kwargs)
+    with pytest.raises(ValueError, match=match):
+        report(evals, trains, n_boot=50)
+
+
+def test_report_design_requires_train_runs(tmp_path):
+    evals, trains = _design(tmp_path)
+    with pytest.raises(ValueError, match="train"):
+        report(evals, [], n_boot=50)
+    with pytest.raises(ValueError, match="train"):
+        report(evals, trains[:2], n_boot=50)
+
+
+def test_report_rejects_eval_from_another_train_run(tmp_path):
+    evals, trains = _design(tmp_path)
+    summary = json.loads((evals[0] / "eval.json").read_text())
+    summary["model_dir"] = str(trains[1] / "cert_run" / "Models")
+    (evals[0] / "eval.json").write_text(json.dumps(summary))
+    with pytest.raises(ValueError, match="model_dir"):
+        report(evals, trains, n_boot=50)
+
+
+def test_report_rejects_trace_count_mismatch(tmp_path):
+    evals, trains = _design(tmp_path)
+    summary = json.loads((evals[0] / "eval.json").read_text())
+    summary["trace_dirs"] = summary["trace_dirs"][:-1]
+    (evals[0] / "eval.json").write_text(json.dumps(summary))
+    with pytest.raises(ValueError, match="trace"):
+        report(evals, trains, n_boot=50)
+
+
+def test_report_design_off_is_stamped_and_has_no_verdict(tmp_path):
+    evals, _ = _design(tmp_path, seeds=(2000,), points=(0,), n_episodes=2)
+    r = report(evals, [], n_boot=50, design=False)
+    assert r["design"] == "NOT PRE-REGISTERED"
+    assert r["primary"]["verdict"] == r["secondary"]["verdict"] == "NOT PRE-REGISTERED"
+    assert r["curves"]["2000"][0]["status"]["status"] == "VALID"
 
 
 def test_report_rejects_duplicate_point(tmp_path):
-    a = _eval_dir(tmp_path, "a", 2000, 290, [], n_crashed=5)
-    b = _eval_dir(tmp_path, "b", 2000, 290, [], n_crashed=5)
+    evals, trains = _design(tmp_path, seeds=(2000,), points=(290,), n_episodes=2)
+    dup = tmp_path / "dup"
+    dup.mkdir()
+    (dup / "eval.json").write_text((evals[0] / "eval.json").read_text())
     with pytest.raises(ValueError, match="duplicate"):
-        report([a, b], [], n_boot=10)
+        report([evals[0], dup], [], n_boot=10, design=False)
+
+
+def test_cli_design_check_flag(tmp_path):
+    evals, trains = _design(tmp_path, seeds=(2000,), points=(0,), n_episodes=2)
+    out = tmp_path / "r.json"
+    with pytest.raises(ValueError, match="seeds"):
+        main(["report", "--eval", *map(str, evals), "--train", *map(str, trains),
+              "--n-boot", "1000", "--out", str(out)])
+    with pytest.raises(SystemExit):
+        main(["report", "--eval", *map(str, evals), "--n-boot", "1000", "--out", str(out)])
+    main(["report", "--eval", *map(str, evals), "--n-boot", "1000", "--design-check", "off",
+          "--out", str(out)])
+    assert json.loads(out.read_text())["design"] == "NOT PRE-REGISTERED"
