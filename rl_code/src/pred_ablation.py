@@ -1,90 +1,100 @@
-"""M2 — eval-time GSP prediction ablation.
+"""M2 — eval-time GSP prediction ablation (GSP_EVAL_ABLATE_PRED).
 
-The GSP prediction for every head variant funnels into ``next_heading_gsp[i]``
-at a single injection site in Main.py. ``apply_pred_ablation`` transforms that
-per-robot prediction vector at eval time according to ``GSP_EVAL_ABLATE_PRED``:
+Main.py applies ``apply_pred_ablation`` once per step to the (R, K) array of
+all robots' predictions, before it is spliced into each robot's actor state:
 
-    none         -> identity (literal no-op; the default training path stays
-                    bit-exact — the SAME object is returned, no allocation)
-    zero         -> all-zeros, same shape/dtype (severs the prediction signal)
-    shuffle      -> same multiset, order permuted under the seeded rng
-                    (preserves the marginal distribution, destroys per-dim content)
-    frozen_mean  -> the running mean of predictions accumulated across the episode
-                    (replaces the live prediction with a constant of matched scale)
+    none          identity (the SAME object; the default path stays bit-exact)
+    zero          all zeros
+    frozen_mean   mean of every prediction this episode (all earlier steps in
+                  ``step_history`` plus the current step, pooled over robots),
+                  broadcast to every robot
+    swap          a random derangement across robots: every robot receives
+                  another robot's same-step prediction (needs R >= 2)
+    time_shuffle  each robot receives its OWN prediction from a uniformly drawn
+                  earlier step of this episode; with no earlier step it
+                  receives zeros (``applied_mode`` reports 'time_shuffle_empty')
+    noise         prediction + N(0, GSP_EVAL_ABLATE_NOISE_STD)
 
-This is the M2 metric from the 2026-07-04 GSP actor-usage pre-reg: comparing
-test-eval success across {none, zero, shuffle, frozen_mean} reveals whether the
-actor *uses* the prediction, and in what form.
-
-The helper is pure — it does not import Main.py. The running-mean accumulator is
-externalized in ``RunningMeanState`` so Main.py owns the per-episode lifecycle
-(reset at episode start), keeping this module stateless and testable in isolation.
+'shuffle' (a permutation of the K dims) was an identity no-op at K=1 and is
+rejected; use 'swap' (across robots) or 'time_shuffle' (across steps).
 """
 
 from __future__ import annotations
 
 import numpy as np
 
-
-class RunningMeanState:
-    """Per-episode accumulator for the ``frozen_mean`` ablation mode.
-
-    Main.py holds one instance per episode and resets it (constructs a fresh one)
-    at each episode boundary so the mean never bleeds across episodes.
-    """
-
-    __slots__ = ("count", "_sum")
-
-    def __init__(self) -> None:
-        self.count: int = 0
-        self._sum: np.ndarray | None = None
-
-    def update_and_mean(self, pred_vec: np.ndarray) -> np.ndarray:
-        """Fold ``pred_vec`` into the accumulator and return the running mean.
-
-        The returned array has the same shape/dtype as ``pred_vec``.
-        """
-        if self._sum is None:
-            self._sum = pred_vec.astype(np.float64, copy=True)
-        else:
-            self._sum = self._sum + pred_vec.astype(np.float64, copy=False)
-        self.count += 1
-        mean = self._sum / self.count
-        return mean.astype(pred_vec.dtype, copy=False)
+MODES = ("none", "zero", "frozen_mean", "swap", "time_shuffle", "noise")
+NOISE_STD_KEY = "GSP_EVAL_ABLATE_NOISE_STD"
+TIME_SHUFFLE_EMPTY = "time_shuffle_empty"
 
 
-def apply_pred_ablation(pred_vec, mode, rng, running_mean_state):
-    """Return the ablated per-robot GSP prediction for eval-time mode ``mode``.
+def validate_ablation_config(mode: str, noise_std) -> None:
+    if mode == "shuffle":
+        raise ValueError(
+            "GSP_EVAL_ABLATE_PRED='shuffle' permuted the K prediction dims and was "
+            "an identity no-op at K=1; it is removed. Use 'swap' (derangement "
+            "across robots) or 'time_shuffle' (earlier step, same robot).")
+    if mode not in MODES:
+        raise ValueError(
+            f"Unknown GSP_EVAL_ABLATE_PRED mode {mode!r}; expected one of {MODES}.")
+    if mode == "noise":
+        if noise_std is None:
+            raise ValueError(f"GSP_EVAL_ABLATE_PRED='noise' requires {NOISE_STD_KEY}.")
+        if float(noise_std) < 0:
+            raise ValueError(f"{NOISE_STD_KEY} must be >= 0, got {noise_std}.")
 
-    Parameters
-    ----------
-    pred_vec : np.ndarray
-        The per-robot GSP prediction vector (shape (K,)) about to be written to
-        ``next_heading_gsp[i]``.
-    mode : str
-        One of {'none', 'zero', 'shuffle', 'frozen_mean'}.
-    rng : np.random.Generator
-        Seeded generator used for the 'shuffle' permutation (deterministic).
-    running_mean_state : RunningMeanState
-        Per-episode accumulator used only by 'frozen_mean'.
 
-    Notes
-    -----
-    'none' returns the SAME object (identity) so the default path is a literal
-    no-op — required for bit-exact equivalence with un-instrumented training.
-    The other modes never mutate ``pred_vec`` in place.
-    """
-    if mode == 'none':
-        # Literal identity. Do NOT touch running_mean_state, do NOT allocate.
-        return pred_vec
-    if mode == 'zero':
-        return np.zeros_like(pred_vec)
-    if mode == 'shuffle':
-        perm = rng.permutation(pred_vec.shape[0])
-        return pred_vec[perm]
-    if mode == 'frozen_mean':
-        return running_mean_state.update_and_mean(pred_vec)
-    raise ValueError(
-        f"Unknown GSP_EVAL_ABLATE_PRED mode {mode!r}; "
-        "expected one of 'none', 'zero', 'shuffle', 'frozen_mean'."
-    )
+def applied_mode(mode: str, step_history) -> str:
+    if mode == "time_shuffle" and len(step_history) == 0:
+        return TIME_SHUFFLE_EMPTY
+    return mode
+
+
+def apply_pred_ablation(mode: str, preds: np.ndarray, rng, step_history,
+                        noise_std=None) -> np.ndarray:
+    if mode == "none":
+        return preds
+    validate_ablation_config(mode, noise_std)
+    n_robots = preds.shape[0]
+    if mode == "zero":
+        return np.zeros_like(preds)
+    if mode == "noise":
+        return (preds + rng.normal(0.0, float(noise_std), size=preds.shape)).astype(preds.dtype)
+    if mode == "swap":
+        if n_robots < 2:
+            raise ValueError(f"swap needs at least 2 robots, got {n_robots}.")
+        perm = rng.permutation(n_robots)
+        while (perm == np.arange(n_robots)).any():
+            perm = rng.permutation(n_robots)
+        return preds[perm].copy()
+    if step_history is None:
+        raise ValueError(f"mode {mode!r} requires step_history (T, R, K).")
+    if mode == "frozen_mean":
+        pooled = np.concatenate([np.asarray(step_history, dtype=np.float64),
+                                 preds[None].astype(np.float64)])
+        return np.broadcast_to(pooled.mean(axis=(0, 1)), preds.shape).astype(preds.dtype)
+    if len(step_history) == 0:
+        return np.zeros_like(preds)
+    steps = rng.integers(0, len(step_history), size=n_robots)
+    return np.asarray(step_history)[steps, np.arange(n_robots)].astype(preds.dtype)
+
+
+class PredHistory:
+    """Per-episode buffer of the un-ablated (R, K) predictions; ``array`` is (T, R, K)."""
+
+    def __init__(self, n_robots: int, k: int) -> None:
+        self._buf = np.empty((64, n_robots, k), dtype=np.float64)
+        self._n = 0
+
+    def append(self, preds: np.ndarray) -> None:
+        if self._n == len(self._buf):
+            self._buf = np.concatenate([self._buf, np.empty_like(self._buf)])
+        self._buf[self._n] = preds
+        self._n += 1
+
+    @property
+    def array(self) -> np.ndarray:
+        return self._buf[:self._n]
+
+    def __len__(self) -> int:
+        return self._n

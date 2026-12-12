@@ -4,7 +4,8 @@ import src.agent as Agent
 from src.env import calculate_gsp_reward, ZMQ_Utility, angle_normalize_signed_deg
 from src.knowledge import build_global_knowledge, build_g_knowledge_all
 from src.hdf5_logger import HDF5Logger
-from src.pred_ablation import apply_pred_ablation, RunningMeanState
+from src.pred_ablation import (PredHistory, apply_pred_ablation, applied_mode,
+                               validate_ablation_config, NOISE_STD_KEY)
 from src.obs_delay import ObsDelayBuffer
 from src.obs_mask import ObsMask
 from src.restore_splice import RestoreSplice
@@ -694,21 +695,31 @@ log.info(_contact_rule.startup_line())
 _goal_rule = GoalBonusRule(config)
 log.info(_goal_rule.startup_line())
 
-# M2 — eval-time GSP prediction ablation (GSP_EVAL_ABLATE_PRED).
-# Read once at startup. The prediction transform is applied at the single
-# next_heading_gsp injection site via src.pred_ablation.apply_pred_ablation.
-# 'none' (default) is a literal identity no-op → training path stays bit-exact.
-# The 'shuffle' mode needs a seeded rng (deterministic per SEED); the
-# 'frozen_mean' mode needs a per-episode running-mean accumulator (reset at
-# episode start). Both are inert on the default 'none' path.
-# See docs/research/2026-07-04-gsp-actor-usage-instrumentation-prereg.md (M2).
+# M2 — eval-time GSP prediction ablation (GSP_EVAL_ABLATE_PRED), see
+# src/pred_ablation.py for the modes. Applied ONCE per step to the (R, K)
+# array of all robots' predictions (_ablate_step) before it is spliced into
+# any actor state; 'none' (default) never calls it → training stays bit-exact.
+# _pred_history holds this episode's un-ablated predictions (frozen_mean,
+# time_shuffle) and is rebuilt at every episode boundary. Only the head→actor
+# splice is ablated: old_heading_gsp (the prev_gsp the head and its neighbor
+# messages read next step) is copied from the ablated next_heading_gsp, as
+# before (audit C-47).
 _gsp_eval_ablate_pred = str(config.get('GSP_EVAL_ABLATE_PRED', 'none'))
-log.info("GSP_EVAL_ABLATE_PRED = %s", _gsp_eval_ablate_pred)
+_gsp_eval_ablate_noise_std = config.get(NOISE_STD_KEY)
+validate_ablation_config(_gsp_eval_ablate_pred, _gsp_eval_ablate_noise_std)
+log.info("GSP_EVAL_ABLATE_PRED = %s (%s = %s)", _gsp_eval_ablate_pred,
+         NOISE_STD_KEY, _gsp_eval_ablate_noise_std)
 _pred_ablation_rng = np.random.default_rng(seed)
-# Per-episode running-mean accumulator for the 'frozen_mean' mode. Reconstructed
-# at each episode boundary (see episode-init block) so the mean never bleeds
-# across episodes. Initialized here for module scope; reset per episode below.
-_pred_frozen_mean_state = RunningMeanState()
+_pred_history = None
+_pred_ablation_applied = 'none'
+
+
+def _ablate_step(raw_preds):
+    mode = applied_mode(_gsp_eval_ablate_pred, _pred_history)
+    out = apply_pred_ablation(_gsp_eval_ablate_pred, raw_preds, _pred_ablation_rng,
+                              _pred_history.array, noise_std=_gsp_eval_ablate_noise_std)
+    _pred_history.append(raw_preds)
+    return out, mode
 
 # Eval-time feature-stats warm-up (GSP_EVAL_FEATURE_STATS_WARMUP_EPISODES).
 # The GSP_E2E_NORMALIZE_FEATURE standardizer's running stats are part of the
@@ -914,9 +925,9 @@ try:
             _prev_robot_x = None
             _prev_robot_y = None
             _prev_cyl_bearing = None
-            # M2: reset the frozen_mean running-mean accumulator at every episode
-            # boundary so the prediction mean never bleeds across episodes.
-            _pred_frozen_mean_state = RunningMeanState()
+            # M2: per-episode prediction history so frozen_mean / time_shuffle
+            # never draw across episodes.
+            _pred_history = PredHistory(Utility.params['num_robots'], _gsp_K)
             # OBS_DELAY_K: reset the actor-observation delay buffer at every
             # episode boundary so no observation leaks from the previous episode
             # (the #1 correctness risk). On the default k=0 path this is inert.
@@ -960,6 +971,11 @@ try:
             if _gsp_eval_stats_warmup_eps > 0:
                 for _m in (models if args.independent_learning else [model]):
                     _m.gsp_eval_stats_warmup_active = _in_stats_warmup
+            # Mode the trace records for the value the actor receives; the
+            # first act of an episode splices the zero init, which for
+            # time_shuffle is the empty-history case.
+            _pred_ablation_applied = ('none' if _in_stats_warmup else
+                                      applied_mode(_gsp_eval_ablate_pred, _pred_history))
 
             # Receive initial observations from the environment
             env_observations, failures, rewards, stats, robot_stats, obj_stats = Utility.parse_msgs(msgs)
@@ -1203,7 +1219,7 @@ try:
                     # spliced from; actions[i] is the action it chose and actor_greedy
                     # the exploration-free argmax of q_eval on the same input.
                     if _trace is not None:
-                        _trace_ablation_mode = 'none' if _in_stats_warmup else _gsp_eval_ablate_pred
+                        _trace_ablation_mode = _pred_ablation_applied
                         _trace_stats = stats_snapshot(getattr(model, 'gsp_feature_stats', None))
                         for i in range(Utility.params['num_robots']):
                             _trace.record_act(
@@ -1561,15 +1577,6 @@ try:
                             for i in range(Utility.params['num_robots']):
                                 next_object_heading[i] = models[i].choose_agent_gsp(agent_prox_flags, test_mode)
                                 next_heading_gsp[i] = next_object_heading[i]
-                                # M2 eval-time prediction ablation (injection site).
-                                # 'none' (default) is a literal identity no-op.
-                                # Deferred during the feature-stats warm-up burn-in
-                                # (stats must reflect the true prediction stream).
-                                if _gsp_eval_ablate_pred != 'none' and not _in_stats_warmup:
-                                    next_heading_gsp[i] = apply_pred_ablation(
-                                        next_heading_gsp[i], _gsp_eval_ablate_pred,
-                                        _pred_ablation_rng, _pred_frozen_mean_state,
-                                    )
                         else:
                             if model.gsp_neighbors:
                                 # Pass env_observations when input enrichment flags are active.
@@ -1588,10 +1595,8 @@ try:
                                     # the NEXT act site (which sets
                                     # next_heading_gsp[i] from the CHOSEN row —
                                     # deliberately NOT set here). Eval ablation
-                                    # (frozen_mean/zero) is applied to EACH row:
-                                    # severed identically across actions, the
-                                    # diagonal collapses to plain Q — exactly
-                                    # the causal-use test. choose_agent_gsp is
+                                    # is applied once per step after this loop.
+                                    # choose_agent_gsp is
                                     # NOT called (the conditioned head's input
                                     # width is GSP_INPUT_SIZE + N; a plain
                                     # forward would be a width mismatch).
@@ -1607,40 +1612,21 @@ try:
                                                 "predict_gsp_actions returned "
                                                 f"shape {_p_rows.shape}, expected "
                                                 f"({_actcond_n}, {_gsp_K}).")
-                                        if _gsp_eval_ablate_pred != 'none' and not _in_stats_warmup:
-                                            # FIX 1 (review): apply the ablation
-                                            # ONCE per robot per step, then
-                                            # BROADCAST the single ablated
-                                            # vector to all N rows. A per-row
-                                            # apply would fold N vectors/robot
-                                            # into RunningMeanState — rows would
-                                            # diverge (each sees the mean after
-                                            # a different fold count), the
-                                            # severing arm would leak row-
-                                            # varying signal, and the
-                                            # accumulator would track NxR per-
-                                            # action forecasts instead of R
-                                            # realized predictions. Fold-stream
-                                            # = realized-action rows only: the
-                                            # row at the robot's LAST chosen
-                                            # action index (init 0) is the
-                                            # realized-prediction analog,
-                                            # matching baseline cardinality
-                                            # (R folds/step). Broadcast rows
-                                            # are bit-identical -> the diagonal
-                                            # collapses to plain Q, exactly the
-                                            # causal-severing contract.
-                                            _abl_row = apply_pred_ablation(
-                                                _p_rows[int(_actcond_last_act[i])],
-                                                _gsp_eval_ablate_pred,
-                                                _pred_ablation_rng,
-                                                _pred_frozen_mean_state,
-                                            )
-                                            _p_rows = np.tile(
-                                                np.asarray(_abl_row,
-                                                           dtype=np.float32),
-                                                (_actcond_n, 1))
                                         _actcond_preds[i] = _p_rows
+                                    if _gsp_eval_ablate_pred != 'none' and not _in_stats_warmup:
+                                        # Ablate ONCE per step over the (R, K)
+                                        # realized-action rows (each robot's
+                                        # row at its LAST chosen action, init
+                                        # 0), then broadcast each robot's
+                                        # ablated vector to all N rows: rows
+                                        # are bit-identical, so the diagonal
+                                        # collapses to plain Q — the causal-
+                                        # severing contract.
+                                        _abl, _pred_ablation_applied = _ablate_step(
+                                            _actcond_preds[np.arange(Utility.params['num_robots']),
+                                                           _actcond_last_act].copy())
+                                        _actcond_preds[:] = np.asarray(
+                                            _abl, dtype=np.float32)[:, None, :]
                                     # [ACTCOND] FIX 4: additive h5 dataset —
                                     # the per-robot (N, K) forecast matrix AS
                                     # STASHED (post row-ablation), basis t
@@ -1701,17 +1687,15 @@ try:
                                 if _trace is not None:
                                     _trace_pred[i] = _as_pred_vec(_trace_clean_gsp, i, _gsp_K)
                                     _trace_noise[i] = _pred_vec.astype(np.float64) - _trace_pred[i]
-                                # M2 eval-time prediction ablation (injection site).
-                                # Applied immediately after next_heading_gsp[i] is set
-                                # and BEFORE make_agent_state consumes it. 'none'
-                                # (default) is a literal identity no-op → bit-exact.
-                                # Deferred during the feature-stats warm-up burn-in
-                                # (stats must reflect the true prediction stream).
-                                if _gsp_eval_ablate_pred != 'none' and not _in_stats_warmup:
-                                    next_heading_gsp[i] = apply_pred_ablation(
-                                        next_heading_gsp[i], _gsp_eval_ablate_pred,
-                                        _pred_ablation_rng, _pred_frozen_mean_state,
-                                    )
+                        # M2 eval-time prediction ablation: once per step over
+                        # all robots' predictions, after every robot's
+                        # next_heading_gsp row is set and BEFORE make_agent_state
+                        # consumes it. Deferred during the feature-stats warm-up
+                        # burn-in (stats must reflect the true prediction stream).
+                        # The actcond path ablates its forecast stack above.
+                        if _gsp_eval_ablate_pred != 'none' and not _in_stats_warmup and not _actcond:
+                            next_heading_gsp[:], _pred_ablation_applied = _ablate_step(
+                                next_heading_gsp.copy())
                         # print("-------------------------------------------------")
                         # print('[GSP]', next_heading_gsp)
 
