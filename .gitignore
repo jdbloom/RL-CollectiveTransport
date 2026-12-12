@@ -17,3 +17,5 @@ argos/argos/*
 *.bo
 *.fasl
 *.pyc.DS_Store
+
+tests/integration/cert/__pycache__/
