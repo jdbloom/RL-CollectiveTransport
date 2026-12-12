@@ -68,7 +68,11 @@ with open(config_path, 'r') as file:
 if config.get('SEED') is None:
     raise ValueError(f"{config_path}: SEED is required; Python/NumPy/torch RNGs are seeded from it")
 seed = int(config['SEED'])
-apply_determinism_settings(seed=seed, enabled=bool(config.get('DETERMINISM_ENABLED', False)))
+_determinism_enabled = config.get('DETERMINISM_ENABLED')
+_determinism_enabled = False if _determinism_enabled is None else _determinism_enabled
+if not isinstance(_determinism_enabled, bool):
+    raise ValueError(f"DETERMINISM_ENABLED must be a bool, got {_determinism_enabled!r}")
+apply_determinism_settings(seed=seed, enabled=_determinism_enabled)
 
 if args.model_path is not None:
     model_file_path = os.path.join(containing_folder, args.model_path)

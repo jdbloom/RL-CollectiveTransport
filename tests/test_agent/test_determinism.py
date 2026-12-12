@@ -2,15 +2,7 @@
 
 Two independent 10-episode smoke trainings with the same seed and
 DETERMINISM_ENABLED=true must produce bit-exact final agent parameter tensors
-(torch.equal() on every weight and bias in the Q-network).
-
-If full bit-exactness is not achievable on the current backend, the test falls
-back to asserting max-abs-diff < 1e-6 and logs a warning. See
-KNOWN_NONDETERMINISM.md at the repo root for the current status.
-
-The CUBLAS_WORKSPACE_CONFIG env var is set at the top of this module (before
-torch is imported) so that CUDA runs also satisfy the timing constraint
-documented in KNOWN_NONDETERMINISM.md.
+(torch.equal() on every weight and bias in the Q-network). No tolerance.
 """
 import os
 import sys
@@ -155,13 +147,7 @@ def test_apply_determinism_seeds_when_disabled():
 
 def test_determinism_bit_exact_same_seed():
     """Two smoke trainings with the same seed and DETERMINISM_ENABLED=True
-    must produce bit-exact Q-network parameters (torch.equal on every tensor).
-
-    If bit-exactness is not achievable (unexpected non-deterministic op), we
-    fall back to asserting max-abs-diff < 1e-6 and emit a warning so the
-    failure is not silent. See KNOWN_NONDETERMINISM.md for the documented
-    current status (bit-exact on MPS PyTorch 2.3.1).
-    """
+    must produce bit-exact Q-network parameters (torch.equal on every tensor)."""
     seed = 42
     config = _load_config()
 
@@ -169,36 +155,9 @@ def test_determinism_bit_exact_same_seed():
     sd2 = _run_smoke_training(seed, config)
 
     assert set(sd1.keys()) == set(sd2.keys()), "State dict key mismatch"
-
-    non_exact = []
-    max_diffs = {}
-    for key in sd1:
-        exact = torch.equal(sd1[key], sd2[key])
-        if not exact:
-            diff = (sd1[key] - sd2[key]).abs().max().item()
-            non_exact.append(key)
-            max_diffs[key] = diff
-
-    if non_exact:
-        # Fallback: tolerate up to 1e-6 absolute difference if the backend
-        # has known floating-point non-determinism.
-        import warnings
-        warnings.warn(
-            f"Bit-exact check failed for keys {non_exact}. "
-            f"Max diffs: {max_diffs}. "
-            f"Falling back to max-abs-diff < 1e-6 tolerance. "
-            f"See KNOWN_NONDETERMINISM.md for context.",
-            stacklevel=2,
-        )
-        for key in non_exact:
-            assert max_diffs[key] < 1e-6, (
-                f"Parameter '{key}' differs by {max_diffs[key]:.2e} between two "
-                f"identically-seeded runs — exceeds 1e-6 tolerance. "
-                f"DETERMINISM_ENABLED=True is not providing sufficient reproducibility."
-            )
-    else:
-        # All parameters are bit-exact — this is the happy path.
-        assert not non_exact, "Unexpected: non_exact is non-empty"
+    diverged = {k: (sd1[k] - sd2[k]).abs().max().item()
+                for k in sd1 if not torch.equal(sd1[k], sd2[k])}
+    assert not diverged, f"identically-seeded runs diverge (max|diff| per tensor): {diverged}"
 
 
 def test_determinism_different_seeds_differ():

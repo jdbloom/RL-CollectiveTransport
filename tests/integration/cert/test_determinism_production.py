@@ -152,3 +152,8 @@ def test_main_calls_apply_determinism():
     assert seeded is not None, "Main.py never calls apply_determinism_settings"
     assert built is not None
     assert seeded < built, f"seeding at line {seeded} must precede Agent construction at {built}"
+
+
+def test_determinism_enabled_must_be_bool(run_main):
+    with pytest.raises(RuntimeError, match="DETERMINISM_ENABLED must be a bool, got 'false'"):
+        run_main({"DETERMINISM_ENABLED": "false"}, episodes=1)
