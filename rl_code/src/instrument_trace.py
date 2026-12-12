@@ -23,7 +23,8 @@ class TraceWriter:
                                      "ablation_mode", "actor_action", "actor_greedy",
                                      "feature_stats", "gsp_head_input")}
         self._learn = {k: [] for k in ("actor_step", "gsp_step", "gsp_attempt")}
-        self._reward = {k: [] for k in ("rew_step", "rew_robot", "env_reward", "shaping")}
+        self._reward = {k: [] for k in ("rew_step", "rew_robot", "env_reward", "shaping",
+                                       "gsp_reward")}
 
     def record_act(self, step: int, robot: int, policy_id: int, actor_input: np.ndarray,
                    gsp_pred, gsp_slot, test_mode: bool, pred_noise, gsp_used,
@@ -52,13 +53,15 @@ class TraceWriter:
         self._learn["gsp_step"].append(int(gsp_step))
         self._learn["gsp_attempt"].append(int(gsp_attempt))
 
-    def record_reward(self, step: int, robot: int, env_reward: float, shaping: float):
+    def record_reward(self, step: int, robot: int, env_reward: float, shaping: float,
+                      gsp_reward: float):
         """env_reward: environment reward + per-robot proximity penalty (reward_env_raw
         component). shaping: every learner-side term added on top (final reward - env_reward)."""
         self._reward["rew_step"].append(int(step))
         self._reward["rew_robot"].append(int(robot))
         self._reward["env_reward"].append(float(env_reward))
         self._reward["shaping"].append(float(shaping))
+        self._reward["gsp_reward"].append(float(gsp_reward))
 
     def close(self, weights_digest: str | None = None) -> str:
         arrays = {k: np.asarray(v, dtype=_ACT_DTYPES.get(k))

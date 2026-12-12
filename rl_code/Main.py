@@ -2229,7 +2229,8 @@ try:
                         r.append(rewards[i][0])
                         if _trace is not None:
                             _trace.record_reward(time_steps, i, _env_raw_step[i],
-                                                 float(rewards[i][0]) - _env_raw_step[i])
+                                                 float(rewards[i][0]) - _env_raw_step[i],
+                                                 float(gsp_reward[i]))
 
                     # --- trajectory-target E2E delayed main-replay store (Bug C Option 1) ---
                     # In E2E mode the head trains ONLY from learn_DDQN_e2e's MSE, so the
