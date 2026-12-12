@@ -16,6 +16,9 @@ OVERRIDES = {"INSTRUMENT_TRACE": True, "GSP_BATCH_SIZE": 64, "EPISODE_TIME": 150
 PROX_ANGLES = np.array([7.5 + 15.0 * k for k in range(12)] + [-172.5 + 15.0 * k for k in range(12)])
 FILTER_DEG = 60.0
 LABEL_BINS = np.linspace(-1.0, 1.0, 41)
+EQ7_PERTURB_STD = 1e-6
+EQ7_N_PERTURBED = 3
+EQ7_NULL_SEEDS = (2001, 2002)
 
 _RUNS = {}
 
@@ -181,7 +184,33 @@ def _kl(p_samples, q_samples):
     return float(np.sum(p * np.log(p / q)))
 
 
-def test_eq7_self_reference_label_shift_after_one_head_update(run_main):
+def _perturbed_head(src, path, seed):
+    gen = torch.Generator().manual_seed(seed)
+    state = {k: v + EQ7_PERTURB_STD * torch.randn(v.shape, generator=gen, dtype=v.dtype)
+             if v.is_floating_point() else v
+             for k, v in torch.load(src, map_location="cpu").items()}
+    torch.save(state, path)
+    return path
+
+
+def _random_update_head(src, update_src, path, seed):
+    """src + a random-direction step with the same per-tensor L2 norm as update_src - src."""
+    gen = torch.Generator().manual_seed(seed)
+    base = torch.load(src, map_location="cpu")
+    upd = torch.load(update_src, map_location="cpu")
+    state = {}
+    for k, v in base.items():
+        if not v.is_floating_point():
+            state[k] = v
+            continue
+        direction = torch.randn(v.shape, generator=gen, dtype=v.dtype)
+        state[k] = v + direction * (torch.linalg.vector_norm(upd[k] - v)
+                                    / torch.linalg.vector_norm(direction))
+    torch.save(state, path)
+    return path
+
+
+def test_eq7_self_reference_label_shift_after_one_head_update(run_main, tmp_path):
     train = run_main({**OVERRIDES, "GSP_CHECKPOINT_EVERY": 1}, episodes=2)
     tr = train.trace
     end = [tr["gsp_step"][tr["learn_episode"] == ep][-1] for ep in (0, 1)]
@@ -189,28 +218,44 @@ def test_eq7_self_reference_label_shift_after_one_head_update(run_main):
 
     before = _head_file(train.model_dir, 0)
     after = train.model_dir / "gsp_snapshots" / "gsp_ep0001.pt"
+    perturbed = [_perturbed_head(before, tmp_path / f"perturbed_{k}.pt", k)
+                 for k in range(EQ7_N_PERTURBED)]
+    random_update = [_random_update_head(before, after, tmp_path / f"random_update_{k}.pt", k)
+                     for k in range(EQ7_N_PERTURBED)]
     digests = {p: checkpoint_digest({"actor": torch.load(p, map_location="cpu")})
-               for p in (before, after)}
+               for p in [before, after, *perturbed, *random_update]}
+    assert len(set(digests.values())) == len(digests)
     assert tr["gsp_head_digest"][tr["learn_episode"] == 0][-1] == digests[before]
     assert tr["gsp_head_digest"][tr["learn_episode"] == 1][-1] == digests[after]
 
-    def rollout(head):
+    def rollout(head, seed=2000):
         extra = None if head is None else ["--best_gsp_ckpt", str(head)]
-        return run_main(OVERRIDES, episodes=2, test=True, model_num=0,
+        return run_main(OVERRIDES, episodes=2, seed=seed, test=True, model_num=0,
                         model_dir=train.model_dir, extra_args=extra)
 
-    runs = {"before": rollout(None), "after": rollout(after), "before_repeat": rollout(None)}
-    for name, path in (("before", before), ("after", after), ("before_repeat", before)):
-        assert (runs[name].trace["gsp_head_digest"] == digests[path]).all(), name
-        assert runs[name].trace["test_mode"].all()
+    arms = {"before": (None, before, 2000), "after": (after, after, 2000),
+            "determinism_repeat": (None, before, 2000)}
+    arms.update({f"null_perturbed_{k}": (p, p, 2000) for k, p in enumerate(perturbed)})
+    arms.update({f"null_seed_{sd}": (None, before, sd) for sd in EQ7_NULL_SEEDS})
+    arms.update({f"null_random_update_{k}": (p, p, 2000) for k, p in enumerate(random_update)})
+    y = {}
+    for name, (head, expect, seed) in arms.items():
+        res = rollout(head, seed)
+        assert (res.trace["gsp_head_digest"] == digests[expect]).all(), name
+        assert res.trace["test_mode"].all()
+        y[name] = _rollout_labels(res)
+        assert y[name].size == 3000, (name, y[name].size)
 
-    y = {k: _rollout_labels(v) for k, v in runs.items()}
-    shift = _kl(y["after"], y["before"])
-    floor = _kl(y["before_repeat"], y["before"])
-    print(f"MEASURE eq7 head_steps={end} n_labels={[v.size for v in y.values()]} "
-          f"KL(after||before)={shift:.5f} KL(before_repeat||before)={floor:.5f} "
-          + " ".join(f"{k}:mean={v.mean():.5f},std={v.std():.5f},"
-                     f"sat={np.mean(np.abs(v) >= 1.0):.4f}" for k, v in y.items()))
+    kl = {name: _kl(v, y["before"]) for name, v in y.items() if name != "before"}
+    assert all(np.isfinite(v) for v in kl.values()), kl
+    diverged = {name: float(np.mean(v != y["before"])) for name, v in y.items()
+                if name.startswith(("null_perturbed", "null_random")) or name == "after"}
+    nulls = [v for k, v in kl.items() if k.startswith("null_")]
+    print(f"MEASURE eq7 head_steps={end} "
+          + " ".join(f"KL({k}||before)={v:.5f}" for k, v in kl.items())
+          + f" null_max={max(nulls):.5f} after_above_all_nulls={kl['after'] > max(nulls)} "
+          + " ".join(f"diff_frac({k})={v:.4f}" for k, v in diverged.items()) + " "
+          + " ".join(f"{k}:mean={v.mean():.5f},std={v.std():.5f}" for k, v in y.items()))
 
 
 BANNED = [({"GSP_STORE_FORCE_THRESHOLD": 4.0}, "C-18/C-19"),

@@ -84,7 +84,7 @@ class HDF5Logger:
         rl_ct_branch: Optional[str] = None,
         gsp_rl_branch: Optional[str] = None,
         count_episodes: bool = True,
-        pred_target_shift: int = 0,
+        pred_target_shift: Optional[int] = 0,
     ):
         """
         Args:
@@ -112,12 +112,13 @@ class HDF5Logger:
                 label it predicts. Main.py logs the fresh prediction for
                 Δθ(t→t+1) on the same row as the label Δθ(t-1→t), so it
                 passes 1; the corr attrs pair prediction row r with label
-                row r + shift.
+                row r + shift. None omits the corr attrs (alignment unverified).
         """
-        if isinstance(pred_target_shift, bool) or not isinstance(pred_target_shift, int) \
-                or pred_target_shift < 0:
+        if pred_target_shift is not None and (
+                isinstance(pred_target_shift, bool) or not isinstance(pred_target_shift, int)
+                or pred_target_shift < 0):
             raise ValueError(
-                f"pred_target_shift must be a non-negative int, got {pred_target_shift!r}")
+                f"pred_target_shift must be None or a non-negative int, got {pred_target_shift!r}")
         self._pred_target_shift = pred_target_shift
         self.hdf5_path = hdf5_path
         self._count_episodes = bool(count_episodes)
@@ -876,29 +877,30 @@ class HDF5Logger:
                     STD_TOL = 1e-12
                     grp.attrs["gsp_output_std"] = pred_std
                     _shift = self._pred_target_shift
-                    _n_steps = len(self.gsp_target)
-                    pred_pair = pred_arr.reshape(_n_steps, -1)[:max(_n_steps - _shift, 0)].ravel()
-                    target_pair = target_arr.reshape(_n_steps, -1)[_shift:].ravel()
-                    if pred_pair.size > 1 and pred_std > STD_TOL and target_std > STD_TOL:
-                        mask = np.isfinite(pred_pair) & np.isfinite(target_pair)
-                        if mask.sum() > 1:
-                            corr = float(np.corrcoef(pred_pair[mask], target_pair[mask])[0, 1])
+                    if _shift is not None:
+                        _n_steps = len(self.gsp_target)
+                        pred_pair = pred_arr.reshape(_n_steps, -1)[:max(_n_steps - _shift, 0)].ravel()
+                        target_pair = target_arr.reshape(_n_steps, -1)[_shift:].ravel()
+                        if pred_pair.size > 1 and pred_std > STD_TOL and target_std > STD_TOL:
+                            mask = np.isfinite(pred_pair) & np.isfinite(target_pair)
+                            if mask.sum() > 1:
+                                corr = float(np.corrcoef(pred_pair[mask], target_pair[mask])[0, 1])
+                            else:
+                                corr = float("nan")
                         else:
                             corr = float("nan")
-                    else:
-                        corr = float("nan")
-                    # Phase 5 metric cleanup (2026-04-29): the existing name
-                    # `gsp_pred_target_corr` is misleading because pred=future_prox
-                    # (head's training target at horizon=5) but target=delta_theta
-                    # (cylinder's per-step heading change from calculate_gsp_reward).
-                    # These are different physical quantities, so the correlation
-                    # was apples-vs-oranges. The new name `production_pred_vs_deltatheta_corr`
-                    # describes what's actually computed. Both names are written
-                    # during a one-batch migration window; the deprecated alias
-                    # will be removed in a follow-up PR after H-phase5-1 lands.
-                    # See docs/superpowers/plans/2026-04-29-metric-cleanup.md.
-                    grp.attrs["production_pred_vs_deltatheta_corr"] = corr
-                    grp.attrs["gsp_pred_target_corr"] = corr  # DEPRECATED — see above
+                        # Phase 5 metric cleanup (2026-04-29): the existing name
+                        # `gsp_pred_target_corr` is misleading because pred=future_prox
+                        # (head's training target at horizon=5) but target=delta_theta
+                        # (cylinder's per-step heading change from calculate_gsp_reward).
+                        # These are different physical quantities, so the correlation
+                        # was apples-vs-oranges. The new name `production_pred_vs_deltatheta_corr`
+                        # describes what's actually computed. Both names are written
+                        # during a one-batch migration window; the deprecated alias
+                        # will be removed in a follow-up PR after H-phase5-1 lands.
+                        # See docs/superpowers/plans/2026-04-29-metric-cleanup.md.
+                        grp.attrs["production_pred_vs_deltatheta_corr"] = corr
+                        grp.attrs["gsp_pred_target_corr"] = corr  # DEPRECATED — see above
 
             # Phase 4 loss-step correlation diagnostic attrs.
             # gsp_loss_step_corr_mean: mean Pearson r between fresh forward-pass preds

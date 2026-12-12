@@ -144,10 +144,14 @@ hdf5_writer = HDF5Logger(
     rl_ct_branch=config.get("RL_CT_BRANCH"),
     gsp_rl_branch=config.get("GSP_RL_BRANCH"),
     count_episodes=train_mode,  # public counter reflects TRAINING episodes only
-    # gsp_heading row t is the fresh prediction for the label on row t+1, except
-    # under GSP_ACTION_CONDITIONED, whose column holds the act-site (consumed) row.
-    pred_target_shift=0 if bool(config.get('GSP_ACTION_CONDITIONED', False)) else 1,
+    # gsp_heading row r is the fresh prediction for the label on row r+1. Under
+    # GSP_ACTION_CONDITIONED the column holds the act-site row, whose alignment
+    # is not certified, so the corr attrs are omitted.
+    pred_target_shift=None if bool(config.get('GSP_ACTION_CONDITIONED', False)) else 1,
 )
+if bool(config.get('GSP_ACTION_CONDITIONED', False)):
+    log.warning("GSP_ACTION_CONDITIONED: h5 production_pred_vs_deltatheta_corr / "
+                "gsp_pred_target_corr NOT written (pred/label alignment uncertified, C-40)")
 
 # Per-episode diagnostics (FAU / weight norms / effective rank / Q-gap / pred
 # diversity). Opt-in via config['DIAGNOSTICS_ENABLED']. The rolling gsp_obs_pool
