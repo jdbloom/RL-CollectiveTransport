@@ -364,7 +364,13 @@ def generate_argos_xml(config):
         raise RuntimeError(f"generate_argos.py failed: {result.stderr}")
 
 
-TEST_CHECKPOINT_EPISODE = 490
+CHECKPOINT_EVERY = 10
+
+
+def last_saved_episode(num_episodes, every=CHECKPOINT_EVERY):
+    if num_episodes < 1:
+        raise ValueError(f"num_episodes must be >= 1, got {num_episodes}")
+    return ((num_episodes - 1) // every) * every
 
 
 def find_best_model(data_dir, models_dir):
@@ -541,18 +547,20 @@ def run_train_and_test(train_name):
 
     # ── EXPLICIT CHECKPOINT ──
     models_dir = os.path.join(PROJECT_ROOT, "rl_code", "Data", train_name, "Models")
-    best_ep = require_checkpoint(models_dir, TEST_CHECKPOINT_EPISODE)
-    model_rel_path = f"Data/{train_name}/Models/Episode_{best_ep}"
-    print(f"  [CKPT]  {train_name} → Episode_{best_ep} (explicit)", flush=True)
+    train_episodes = config["NUM_EPISODES"]
+    test_ep = require_checkpoint(models_dir, last_saved_episode(train_episodes))
+    print(f"  TEST checkpoint episode={test_ep} of train_episodes={train_episodes}", flush=True)
+    model_rel_path = f"Data/{train_name}/Models/Episode_{test_ep}"
+    print(f"  [CKPT]  {train_name} → Episode_{test_ep} (explicit)", flush=True)
 
     # ── TEST ──
     test_results = []
     tests = TEST_PLAN.get(train_name, [])
     for test_name, test_obs, test_gate, test_gate_curr, test_prisms, test_port in tests:
-        print(f"  [TEST]  Starting {test_name} (model from Episode_{best_ep})", flush=True)
+        print(f"  [TEST]  Starting {test_name} (model from Episode_{test_ep})", flush=True)
         test_config = make_config(
             test_name, gsp, neighbors, test_obs, test_gate, test_gate_curr, test_prisms,
-            test_port, TEST_EPISODES, test=True, model_num=best_ep,
+            test_port, TEST_EPISODES, test=True, model_num=test_ep,
             recurrent=recurrent, attention=attention,
         )
         try:
@@ -599,7 +607,7 @@ def run_train_and_test(train_name):
         "train": train_name, "status": "DONE",
         "train_episodes": count_episodes(train_name),
         "train_duration": time.time() - train_start,
-        "checkpoint": f"Episode_{best_ep}",
+        "checkpoint": f"Episode_{test_ep}",
         "tests": test_results,
     }
 

@@ -270,11 +270,10 @@ def _weights_digest(m):
 
 def _log_loaded(m):
     if m.networks['learning_scheme'] in ('DQN', 'DDQN'):
-        sha = _weights_digest(m)
+        log.info("LOADED checkpoint=%s sha=%s", model_file_path, _weights_digest(m))
     else:
-        sha = 'UNVERIFIED'
-        log.warning("LOADED weights digest unavailable for scheme %s", m.networks['learning_scheme'])
-    log.info("LOADED checkpoint=%s sha=%s", model_file_path, sha)
+        log.warning("LOADED_UNVERIFIED checkpoint=%s scheme=%s",
+                    model_file_path, m.networks['learning_scheme'])
 
 
 def _log_loaded_head():
