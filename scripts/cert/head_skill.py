@@ -38,8 +38,8 @@ MIN_EPISODES = 2
 BOOT_SEED = 1
 TIMEOUT_PER_EPISODE_S = 3600
 FAIL_MESSAGE = f"offset {OFFSET} starves the head"
-PRIMARY_FAIL = ("FAIL expected by construction: persistence (R\u00b2\u22480.98) is an oracle the "
-                "robots never observe; see secondary for whether the head learns")
+PERSIST_MARGIN = 0.1
+DESIGN_EPISODE_TIME = 4500
 PRIMARY_LABEL = "primary (pre-registered): head beats constant-mean AND persistence"
 SECONDARY_LABEL = ("secondary (added before trained data; persistence R\u00b2\u22480.98 makes "
                    "primary uninformative)")
@@ -250,8 +250,29 @@ def _verdict(final: dict, diffs, label: str, fail_message: str, design: bool) ->
             "flagged": flagged, "seeds": seeds}
 
 
+def _primary_fail_message(final: dict, seeds: dict) -> str:
+    parts, by_construction = [], []
+    for seed, point in sorted(final.items(), key=lambda x: int(x[0])):
+        if seeds[str(seed)]["status"] != "VALID":
+            parts.append(f"{seed}: no valid point {FINAL_POINT}")
+            continue
+        head, persist = point["metrics"]["r2_head"], point["metrics"]["r2_persist"]
+        parts.append(f"{seed}: persistence R\u00b2 {persist:.3f} vs head R\u00b2 {head:.3f}")
+        if not seeds[str(seed)]["beats"]:
+            by_construction.append(persist >= head + PERSIST_MARGIN)
+    detail = "; ".join(parts)
+    if by_construction and all(by_construction):
+        return (f"FAIL expected by construction: persistence is an oracle the robots never "
+                f"observe and its measured R\u00b2 is >= head R\u00b2 + {PERSIST_MARGIN} on every "
+                f"failing seed ({detail}); see secondary for whether the head learns")
+    return f"FAIL: {detail}"
+
+
 def verdict12(final: dict, design: bool = True) -> dict:
-    return _verdict(final, DIFFS, PRIMARY_LABEL, PRIMARY_FAIL, design)
+    v = _verdict(final, DIFFS, PRIMARY_LABEL, "", design)
+    if v["verdict"] == "FAIL":
+        v["message"] = _primary_fail_message(final, v["seeds"])
+    return v
 
 
 def verdict12_secondary(final: dict, design: bool = True) -> dict:
@@ -367,6 +388,12 @@ def _check_design(summaries, trains):
     if len(trains) != len(SEEDS) or sorted(by_seed) != list(SEEDS):
         raise ValueError(f"pre-registered design needs one train run per seed {list(SEEDS)}, "
                          f"got {[t['seed'] for t in trains]}")
+    eval_time = summaries[0][1]["episode_time"]
+    times = sorted({eval_time} | {t["episode_time"] for t in trains})
+    if times != [DESIGN_EPISODE_TIME]:
+        raise ValueError(f"pre-registered design needs train and eval EPISODE_TIME == "
+                         f"{DESIGN_EPISODE_TIME}, got eval {eval_time} and train "
+                         f"{[t['episode_time'] for t in trains]}")
     for t in trains:
         if t["offset"] != OFFSET:
             raise ValueError(f"train seed {t['seed']}: offset {t['offset']} != {OFFSET}")

@@ -8,7 +8,7 @@ import torch
 import yaml
 
 from scripts.cert import head_skill
-from scripts.cert.head_skill import (EVAL_POINTS, FAIL_MESSAGE, LEARN_STEPS, PRIMARY_FAIL,
+from scripts.cert.head_skill import (EVAL_POINTS, FAIL_MESSAGE, LEARN_STEPS,
                                      SECONDARY_LABEL, SEEDS, eval_seed, evaluate, head_dataset,
                                      head_skill_metrics, head_updates, main, point_status,
                                      report, verdict12, verdict12_secondary)
@@ -195,8 +195,8 @@ def test_act_steps_beyond_episode_time_fail_loud(tmp_path):
         head_dataset([tmp_path / "trace"], T - 1)
 
 
-def _metrics(dc=0.1, lc=0.05, dp=0.1, lp=0.05):
-    return {"head_minus_const": {"point": dc, "ci_low": lc, "ci_high": dc + 0.1},
+def _metrics(dc=0.1, lc=0.05, dp=0.1, lp=0.05, r2h=0.5, r2p=0.4):
+    return {"r2_head": r2h, "r2_persist": r2p,"head_minus_const": {"point": dc, "ci_low": lc, "ci_high": dc + 0.1},
             "head_minus_persist": {"point": dp, "ci_low": lp, "ci_high": dp + 0.1}}
 
 
@@ -221,12 +221,38 @@ def test_verdict_pass_two_of_three():
     assert v["verdict"] == "PASS" and v["n_beating"] == 2
 
 
-def test_primary_fail_is_reported_as_expected_by_construction():
-    v = verdict12(_three(_final(_metrics()), _final(_metrics(lc=-0.01)),
-                         _final(_metrics(dp=-0.1))))
-    assert v["verdict"] == "FAIL" and v["message"] == PRIMARY_FAIL
-    assert "starves" not in PRIMARY_FAIL and "by construction" in PRIMARY_FAIL
-    assert v["label"].startswith("primary")
+def _persist_fail(r2h, r2p):
+    return _final(_metrics(dp=r2h - r2p, lp=r2h - r2p - 0.01, r2h=r2h, r2p=r2p))
+
+
+def test_primary_fail_expected_by_construction_uses_measured_persistence():
+    v = verdict12(_three(_persist_fail(-0.187, 0.9789), _persist_fail(0.5, 0.9612),
+                         _persist_fail(0.2, 0.97)))
+    assert v["verdict"] == "FAIL" and v["label"].startswith("primary")
+    assert v["message"].startswith("FAIL expected by construction")
+    assert "2000: persistence R\u00b2 0.979 vs head R\u00b2 -0.187" in v["message"]
+    assert "2001: persistence R\u00b2 0.961 vs head R\u00b2 0.500" in v["message"]
+    assert "0.98" not in v["message"] and "starves" not in v["message"]
+
+
+@pytest.mark.parametrize("r2h", [0.88, 0.95])
+def test_primary_fail_is_plain_when_persistence_margin_below_point_one(r2h):
+    v = verdict12(_three(_persist_fail(-0.187, 0.9789), _persist_fail(r2h, 0.97),
+                         _persist_fail(0.2, 0.97)))
+    assert v["verdict"] == "FAIL"
+    assert v["message"].startswith("FAIL: ") and "by construction" not in v["message"]
+    assert f"2001: persistence R\u00b2 0.970 vs head R\u00b2 {r2h:.3f}" in v["message"]
+
+
+def test_primary_fail_margin_boundary_is_inclusive():
+    v = verdict12(_three(*[_persist_fail(0.5, 0.6)] * 3))
+    assert v["message"].startswith("FAIL expected by construction")
+
+
+def test_primary_fail_with_no_valid_final_point_is_plain():
+    v = verdict12(_three(*[_final(None)] * 3))
+    assert v["verdict"] == "FAIL" and v["message"].startswith("FAIL: ")
+    assert "2000: no valid point 290" in v["message"]
 
 
 def test_secondary_ignores_persistence():
@@ -437,7 +463,8 @@ def test_non_gsp_n_config_fails_loud(tmp_path):
 
 
 def _design(tmp_path, seeds=SEEDS, points=EVAL_POINTS, n_episodes=5, crashed=None,
-            train_episodes=300, train_offset=1000):
+            train_episodes=300, train_offset=1000, episode_time=4500,
+            train_episode_time=4500):
     crashed = {} if crashed is None else crashed
     rng = np.random.default_rng(0)
     evals, trains = [], []
@@ -446,7 +473,7 @@ def _design(tmp_path, seeds=SEEDS, points=EVAL_POINTS, n_episodes=5, crashed=Non
         tdir.mkdir()
         (tdir / "train.json").write_text(json.dumps({
             "seed": seed, "offset": train_offset, "episodes": train_episodes,
-            "run_dir": "cert_run", "episode_time": T, "actor_learn_steps": 10,
+            "run_dir": "cert_run", "episode_time": train_episode_time, "actor_learn_steps": 10,
             "head_updates_total": 1200, "head_updates_per_episode_mean": 4.0}))
         trains.append(tdir)
         for p in points:
@@ -461,7 +488,7 @@ def _design(tmp_path, seeds=SEEDS, points=EVAL_POINTS, n_episodes=5, crashed=Non
                                lambda s, i, n=noisy: n[(s, i)])
                 traces.append(f"t{k}")
             (d / "eval.json").write_text(json.dumps({
-                "arm": "GSP-N", "seed": seed, "model_num": p, "episode_time": T,
+                "arm": "GSP-N", "seed": seed, "model_num": p, "episode_time": episode_time,
                 "config": "c.yml", "n_episodes": n_episodes, "n_crashed": n_crash,
                 "trace_dirs": traces, "train_seed": seed,
                 "model_dir": str(tdir / "cert_run" / "Models")}))
@@ -489,6 +516,8 @@ def test_report_design_mode_primary_and_secondary(tmp_path):
     ({"seeds": (2000, 2001, 2005)}, "seeds"),
     ({"train_episodes": 3}, "300 episodes"),
     ({"train_offset": 10}, "offset"),
+    ({"train_episode_time": 300}, "EPISODE_TIME"),
+    ({"episode_time": 300, "train_episode_time": 300}, "EPISODE_TIME"),
 ])
 def test_report_enforces_pre_registered_design(tmp_path, kwargs, match):
     evals, trains = _design(tmp_path, **kwargs)
