@@ -119,11 +119,11 @@ def test_eq5_stored_pair_alignment_and_filter(eq_run):
     flat = np.stack([prox, prox[:, np.arange(n) - 1], prox[:, (np.arange(n) + 1) % n]],
                     axis=-1).reshape(prox.shape[0], -1)[:, :n]
 
-    exp_step, exp_input, exp_label, own_disagree = [], [], [], 0
+    exp_step, exp_input, exp_label, old_index_disagree = [], [], [], 0
     for s in range(1, prox.shape[0]):
         for i in range(n):
-            chosen = flat[s - 1, i] > 0 and env["force_stat"][s, i, 0] > 0.0
-            own_disagree += chosen != (prox[s - 1, i] > 0)
+            chosen = prox[s - 1, i] > 0 and env["force_stat"][s, i, 0] > 0.0
+            old_index_disagree += (flat[s - 1, i] > 0) != (prox[s - 1, i] > 0)
             if chosen:
                 exp_step.append(s)
                 exp_input.append(x[s - 1, i])
@@ -137,7 +137,7 @@ def test_eq5_stored_pair_alignment_and_filter(eq_run):
         stat[..., 0], np.hypot(xy[..., 0] - stat[..., 1], xy[..., 1] - stat[..., 2]), atol=1e-3)
     origin = np.abs(stat[..., 0] - np.hypot(xy[..., 0], xy[..., 1]))
     print(f"MEASURE eq5 stored={len(exp_step)} of {n * (prox.shape[0] - 1)} "
-          f"filter_vs_own_prox_disagreements={own_disagree} "
+          f"old_index_filter_disagreements={old_index_disagree} "
           f"force_stat_minus_dist_origin_max={origin.max():.4f} "
           f"force_stat_min={stat[..., 0].min():.4f}")
 
@@ -211,3 +211,18 @@ def test_eq7_self_reference_label_shift_after_one_head_update(run_main):
           f"KL(after||before)={shift:.5f} KL(before_repeat||before)={floor:.5f} "
           + " ".join(f"{k}:mean={v.mean():.5f},std={v.std():.5f},"
                      f"sat={np.mean(np.abs(v) >= 1.0):.4f}" for k, v in y.items()))
+
+
+BANNED = [({"GSP_STORE_FORCE_THRESHOLD": 4.0}, "C-18/C-19"),
+          ({"GSP_INPUT_TEMPORAL_STACK_K": 2}, "C-24"),
+          ({"RECURRENT": True}, "C-24")] + [
+    ({flag: True}, "C-24") for flag in (
+        "GSP_INPUT_INCLUDE_GOAL", "GSP_INPUT_INCLUDE_CYL_REL", "GSP_INPUT_FULL_PROX",
+        "GSP_INPUT_INCLUDE_CYL_BEARING_DELTA", "GSP_INPUT_INCLUDE_PAYLOAD_STATE",
+        "GSP_INPUT_INCLUDE_SELF_DYNAMICS")]
+
+
+@pytest.mark.parametrize("overrides,audit_ref", BANNED, ids=[next(iter(o)) for o, _ in BANNED])
+def test_banned_gsp_config_fails_at_startup(run_main, overrides, audit_ref):
+    with pytest.raises(RuntimeError, match=audit_ref):
+        run_main(overrides, episodes=1)

@@ -17,6 +17,7 @@ from src.diagnostics import ExperimentLogger
 from src.instrument_trace import TraceWriter, CallCounter, checkpoint_digest, stats_snapshot
 from src.determinism import apply_determinism_settings
 from src.gsp_offset import EpisodeOffsetMeter, gsp_learning_offset
+from src.gsp_bans import reject_banned_gsp_config
 
 #from python_code.comms_viz import viz
 
@@ -96,6 +97,7 @@ learning_scheme = config['LEARNING_SCHEME']
 learn_every = int(config.get('LEARN_EVERY', 1))
 if config['GSP']:
     _gsp_offset = gsp_learning_offset(config)
+    reject_banned_gsp_config(config)
 port = str(config['PORT'])
 test_mode = args.test
 train_mode = not test_mode
@@ -1805,14 +1807,10 @@ try:
                         # print("-------------------------------------------------")
                         # print('[GSP]', next_heading_gsp)
 
-                        # Store GSP Transition — guard by per-robot force magnitude.
-                        # GSP_STORE_FORCE_THRESHOLD concentrates training on samples where
-                        # the robot is actively applying force (top ~25% of samples at
-                        # threshold ~4.0), which multiplies the linear-R² ceiling of the
-                        # prediction problem 3–4× (see
-                        # docs/research/2026-04-13-gsp-ddpg-vs-attention-collapse.md).
-                        # 0.0 = filter disabled (legacy behavior).
-                        force_thr = float(config.get('GSP_STORE_FORCE_THRESHOLD', 0.0))
+                        # stats[i][0] is distance from origin, not force (C-18/C-19);
+                        # thresholds other than 0 are rejected at startup (src/gsp_bans.py).
+                        force_thr = config.get('GSP_STORE_FORCE_THRESHOLD')
+                        force_thr = 0.0 if force_thr is None else float(force_thr)
                         if _goal_logical_done:
                             # GOAL-ENTRY zombie phase: same suppression as
                             # the contact zombie below — the episode is
@@ -1834,8 +1832,8 @@ try:
                             pass
                         elif model.gsp_neighbors:
                             _env_obs_arg = env_observations if _gsp_input_needs_env_obs else None
-                            states, state_prox_flags = model.make_gsp_states(
-                                old_agent_prox_flags, neighbors_old_heading_gsp, True,
+                            states = model.make_gsp_states(
+                                old_agent_prox_flags, neighbors_old_heading_gsp,
                                 env_observations=_env_obs_arg,
                                 payload_state=_payload_state_arg,
                                 self_dynamics=_self_dynamics_arg,
@@ -2034,7 +2032,7 @@ try:
                                 # array is stored as the action field in the replay buffer.
                                 _label_to_store = _multi_label if _multi_label.size > 1 else float(_multi_label[0])
                                 for i in range(Utility.params['num_robots']):
-                                    if np.sum(state_prox_flags[i]) > 0 and stats[i][0] > force_thr:
+                                    if old_agent_prox_flags[i] > 0 and stats[i][0] > force_thr:
                                         if model.gsp_networks['learning_scheme'] == 'attention':
                                             model.store_gsp_transition(states[i], label, 0, 0, 0)
                                             hdf5_writer.record_stored_transition(label, states[i])
