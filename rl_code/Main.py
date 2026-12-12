@@ -12,6 +12,7 @@ from src.contact_rule import ContactRule
 from src.goal_rule import GoalBonusRule
 from src.zmq_diagnostics import DiagnosticSocket
 from src.diagnostics import ExperimentLogger
+from src.instrument_trace import TraceWriter, CallCounter
 
 #from python_code.comms_viz import viz
 
@@ -509,6 +510,56 @@ else:
 # episode-init block asserts the emptied-invariant per episode.
 _actcond_pending_store = []
 
+# INSTRUMENT_TRACE — opt-in per-step certification trace (src/instrument_trace.py).
+# Records, at the consumption boundary, the exact array each robot's actor
+# receives, the GSP head's deterministic output and the exploration noise the
+# actor actually saw, plus actor/GSP learn counters after every learn() call.
+# Off (default) executes no trace code.
+_instrument_trace = config.get('INSTRUMENT_TRACE')
+_instrument_trace = False if _instrument_trace is None else _instrument_trace
+if not isinstance(_instrument_trace, bool):
+    raise ValueError(f"INSTRUMENT_TRACE must be a bool, got {_instrument_trace!r}")
+_trace = None
+_trace_gsp_attempts = None
+if _instrument_trace:
+    if args.independent_learning:
+        raise ValueError("INSTRUMENT_TRACE requires the shared CTDE model "
+                         "(--independent_learning off)")
+    if _actcond:
+        raise ValueError("INSTRUMENT_TRACE does not support GSP_ACTION_CONDITIONED")
+    if config['GSP']:
+        _trace_gsp_scheme = model.gsp_networks['learning_scheme']
+        if (_trace_gsp_scheme != 'DDPG' or model.recurrent_gsp or model.attention_gsp
+                or getattr(model, 'gsp_jepa_enabled', False)
+                or getattr(model, 'gsp_actor_latent_primary', False)):
+            raise ValueError(
+                "INSTRUMENT_TRACE supports only the stateless DDPG GSP head "
+                f"(got scheme={_trace_gsp_scheme}, recurrent={model.recurrent_gsp}, "
+                f"attention={model.attention_gsp})")
+        _trace_gsp_attempts = CallCounter(model, 'learn_gsp')
+    _trace_max_steps = config.get('INSTRUMENT_TRACE_MAX_STEPS')
+    if _trace_max_steps is None:
+        _trace_max_steps = config.get('EPISODE_TIME')
+    if _trace_max_steps is None:
+        raise ValueError("INSTRUMENT_TRACE needs EPISODE_TIME (the ARGoS episode "
+                         "length) or INSTRUMENT_TRACE_MAX_STEPS in agent_config.yml")
+    _trace_max_steps = int(_trace_max_steps)
+    _trace_path = os.path.join(recording_path, 'trace')
+    _trace = TraceWriter(_trace_path, _trace_max_steps)
+    log.info("INSTRUMENT_TRACE ENGAGED path=%s max_steps=%d", _trace_path, _trace_max_steps)
+else:
+    log.info("INSTRUMENT_TRACE: off")
+
+
+def _as_pred_vec(ctde_gsp, i, k):
+    pred_raw = ctde_gsp[i] if len(ctde_gsp) > 1 else ctde_gsp
+    if hasattr(pred_raw, 'detach'):
+        pred_raw = pred_raw.detach().cpu().numpy()
+    pred_vec = np.asarray(pred_raw, dtype=np.float32).ravel()
+    if pred_vec.size != k:
+        pred_vec = np.resize(pred_vec, k)
+    return pred_vec
+
 # GSP_SPLICE_ADVANTAGE_ONLY (advantage-stream splice, GSP-RL#42) — fail-loud
 # engaged-path assertion, same contract as the BATCHED_ACTOR_FORWARD lines
 # above: exactly one of these two lines prints at every startup, keyed on the
@@ -751,6 +802,15 @@ try:
                 _gsp_K = getattr(_model_for_gsp_k, 'gsp_network_output', 1) if config.get('GSP') else 1
             next_heading_gsp = np.zeros((Utility.params['num_robots'], _gsp_K))
             old_heading_gsp = np.zeros((Utility.params['num_robots'], _gsp_K))
+            # INSTRUMENT_TRACE: per-robot head output / noise behind the
+            # prediction currently spliced into agent_states; NaN until the
+            # first prediction of the episode.
+            if _trace is not None and config['GSP']:
+                _trace_pred = np.full((Utility.params['num_robots'], _gsp_K), np.nan)
+                _trace_noise = np.full((Utility.params['num_robots'], _gsp_K), np.nan)
+            else:
+                _trace_pred = None
+                _trace_noise = None
             # [ACTCOND] per-robot (N, K) per-action forecast stash, written at
             # the GSP-predict site and consumed at the NEXT act site (the act
             # site runs before the predict site within a loop iteration, so
@@ -1005,6 +1065,23 @@ try:
                     actions_to_take = []
                     time_steps += 1
                     robot_failures = []
+
+                    # INSTRUMENT_TRACE: agent_states[i] is the exact array the
+                    # acting call below receives (per-robot or batched path);
+                    # next_heading_gsp[i] is the (post-ablation) value it was
+                    # spliced from.
+                    if _trace is not None:
+                        _trace_ablation_mode = 'none' if _in_stats_warmup else _gsp_eval_ablate_pred
+                        for i in range(Utility.params['num_robots']):
+                            _trace.record_act(
+                                time_steps, i, id(model.networks), agent_states[i],
+                                None if _trace_pred is None else _trace_pred[i],
+                                slice(len(_actor_env_obs[i]), len(_actor_env_obs[i]) + _gsp_K)
+                                if config['GSP'] else None,
+                                test_mode,
+                                None if _trace_noise is None else _trace_noise[i],
+                                next_heading_gsp[i] if config['GSP'] else None,
+                                _trace_ablation_mode)
 
                     # #53-B: one stacked forward for all robots when the
                     # batched gate is on and no robot is failed this step
@@ -1508,6 +1585,7 @@ try:
                                     ctde_gsp = None  # no single shared prediction on the diagonal path
                                 else:
                                     ctde_gsp = model.choose_agent_gsp(agent_gsp_states, test_mode)
+                                _gsp_head_args = agent_gsp_states
                                 gsp_obs_per_robot = agent_gsp_states
                                 # GSP-N head takes (GSP_INPUT_SIZE,) per robot; agent_gsp_states
                                 # is already shape (R, GSP_INPUT_SIZE) — use directly.
@@ -1517,6 +1595,7 @@ try:
                                 # [self_prox, self_prev_gsp, other_i_prox, other_i_prev_gsp, ...]
                                 agent_gsp_states = model.make_gsp_states_broadcast(agent_prox_flags, old_heading_gsp)
                                 ctde_gsp = model.choose_agent_gsp(agent_gsp_states, test_mode)
+                                _gsp_head_args = agent_gsp_states
                                 gsp_obs_per_robot = agent_gsp_states
                                 diag_gsp_head_input = agent_gsp_states
                             else:
@@ -1527,11 +1606,17 @@ try:
                                 # branch left gsp_obs_per_robot=None, blocking the recomputed
                                 # per-robot corr metric for plain GSP cells (BLOCKED B-004).
                                 ctde_gsp = model.choose_agent_gsp(agent_prox_flags, test_mode)
+                                _gsp_head_args = agent_prox_flags
                                 gsp_obs_per_robot = np.asarray(agent_prox_flags, dtype=np.float32).reshape(-1, 1)
                                 # The actual head input is one shared (GSP_INPUT_SIZE,) vector —
                                 # the full agent_prox_flags list. Wrap in a length-1 batch dim so
                                 # the pool-populating loop yields one sample per step.
                                 diag_gsp_head_input = np.asarray(agent_prox_flags, dtype=np.float32).reshape(1, -1)
+                            # INSTRUMENT_TRACE: same head, same input, test=True —
+                            # the noise-free output (stateless DDPG head only,
+                            # enforced at startup).
+                            _trace_clean_gsp = (model.choose_agent_gsp(_gsp_head_args, True)
+                                                if _trace is not None else None)
                             for i in range(Utility.params['num_robots']):
                                 if _actcond:
                                     # [ACTCOND] next_heading_gsp is set at the
@@ -1545,13 +1630,11 @@ try:
                                 # (depending on choose_action's return path). Handle both.
                                 # NOTE: do NOT use `[-1]` here — that would truncate the K-dim
                                 # vector to its last element. Take the whole per-agent prediction.
-                                _pred_raw = ctde_gsp[i] if len(ctde_gsp) > 1 else ctde_gsp
-                                if hasattr(_pred_raw, 'detach'):
-                                    _pred_raw = _pred_raw.detach().cpu().numpy()
-                                _pred_vec = np.asarray(_pred_raw, dtype=np.float32).ravel()
-                                if _pred_vec.size != _gsp_K:
-                                    _pred_vec = np.resize(_pred_vec, _gsp_K)
+                                _pred_vec = _as_pred_vec(ctde_gsp, i, _gsp_K)
                                 next_heading_gsp[i] = _pred_vec
+                                if _trace is not None:
+                                    _trace_pred[i] = _as_pred_vec(_trace_clean_gsp, i, _gsp_K)
+                                    _trace_noise[i] = _pred_vec.astype(np.float64) - _trace_pred[i]
                                 # M2 eval-time prediction ablation (injection site).
                                 # Applied immediately after next_heading_gsp[i] is set
                                 # and BEFORE make_agent_state consumes it. 'none'
@@ -2278,6 +2361,13 @@ try:
                                         hdf5_writer.record_e2e_diagnostics(e2e_diag)
                             else:
                                 loss = model.learn()
+                                if _trace is not None:
+                                    _trace.record_learn(
+                                        model.networks['learn_step_counter'],
+                                        -1 if _trace_gsp_attempts is None
+                                        else model.gsp_networks['learn_step_counter'],
+                                        -1 if _trace_gsp_attempts is None
+                                        else _trace_gsp_attempts.count)
                                 if isinstance(loss, tuple):
                                     loss = loss[0]
                                 gsp_step_loss = getattr(model, "last_gsp_loss", None)
@@ -2709,6 +2799,11 @@ try:
                                 _json_ckpt.dump(idx, open(idx_path, 'w'))
                             except Exception as _e:
                                 log.warning(f'GSP checkpoint save failed at ep {ep_counter}: {_e}')
+                        if _trace is not None:
+                            if _trace.episode != ep_counter:
+                                raise RuntimeError(
+                                    f"INSTRUMENT_TRACE episode {_trace.episode} != ep_counter {ep_counter}")
+                            _trace.close()
                         ep_counter += 1
 
                         # Send acknowledgment
