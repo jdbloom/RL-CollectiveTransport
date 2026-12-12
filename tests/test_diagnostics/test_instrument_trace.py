@@ -1,7 +1,9 @@
 import numpy as np
 import pytest
+import torch
+from gsp_rl.src.actors.feature_stats import RunningStandardizer
 
-from src.instrument_trace import CallCounter, TraceWriter
+from src.instrument_trace import CallCounter, TraceWriter, checkpoint_digest, stats_snapshot
 
 
 def test_close_writes_one_file_per_episode(tmp_path):
@@ -66,3 +68,40 @@ def test_call_counter_counts_and_delegates():
     assert head.learn_gsp(3) == 6
     head.learn_gsp(1)
     assert counter.count == 2
+
+
+def test_optional_act_fields_default_to_empty(tmp_path):
+    writer = TraceWriter(str(tmp_path), max_steps=10)
+    writer.record_act(1, 0, 7, np.zeros(3), None, None, False, None, None, "none")
+    writer.record_act(2, 0, 7, np.zeros(3), None, None, True, None, None, "none",
+                      actor_action=4, actor_greedy=5)
+    ep0 = np.load(writer.close())
+    np.testing.assert_array_equal(ep0["actor_action"], [-1, 4])
+    np.testing.assert_array_equal(ep0["actor_greedy"], [-1, 5])
+    assert ep0["feature_stats"].shape == (2, 0)
+    assert ep0["weights_digest"].tolist() == [""]
+
+
+def test_feature_stats_and_digest_recorded(tmp_path):
+    writer = TraceWriter(str(tmp_path), max_steps=10)
+    writer.record_act(1, 0, 7, np.zeros(3), None, None, True, None, None, "none",
+                      feature_stats=np.array([3.0, 0.5, 2.0]))
+    ep0 = np.load(writer.close(weights_digest="abc"))
+    np.testing.assert_array_equal(ep0["feature_stats"], [[3.0, 0.5, 2.0]])
+    assert ep0["weights_digest"].tolist() == ["abc"]
+
+
+def test_checkpoint_digest_is_order_free_and_content_sensitive():
+    a = {"w": torch.ones(2, 2), "b": torch.zeros(2)}
+    b = {"b": torch.zeros(2), "w": torch.ones(2, 2)}
+    assert checkpoint_digest({"q": a, "h": b}) == checkpoint_digest({"h": b, "q": a})
+    changed = {"w": torch.ones(2, 2), "b": torch.tensor([0.0, 1e-30])}
+    assert checkpoint_digest({"q": a}) != checkpoint_digest({"q": changed})
+    assert checkpoint_digest({"q": a}) != checkpoint_digest({"r": a})
+
+
+def test_stats_snapshot():
+    assert stats_snapshot(None) is None
+    stats = RunningStandardizer(dim=1)
+    stats.update(np.array([1.0, 3.0]))
+    np.testing.assert_allclose(stats_snapshot(stats), [2.0, 2.0, np.sqrt(1.0 + 1e-5)])

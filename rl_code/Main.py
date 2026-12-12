@@ -13,7 +13,7 @@ from src.actor_layout import actor_input_layout
 from src.goal_rule import GoalBonusRule
 from src.zmq_diagnostics import DiagnosticSocket
 from src.diagnostics import ExperimentLogger
-from src.instrument_trace import TraceWriter, CallCounter
+from src.instrument_trace import TraceWriter, CallCounter, checkpoint_digest, stats_snapshot
 from src.determinism import apply_determinism_settings
 
 #from python_code.comms_viz import viz
@@ -548,6 +548,9 @@ if _instrument_trace:
                          "(--independent_learning off)")
     if _actcond:
         raise ValueError("INSTRUMENT_TRACE does not support GSP_ACTION_CONDITIONED")
+    if model.networks['learning_scheme'] not in ('DQN', 'DDQN'):
+        raise ValueError("INSTRUMENT_TRACE supports only the DQN/DDQN actor "
+                         f"(got {model.networks['learning_scheme']})")
     if config['GSP']:
         _trace_gsp_scheme = model.gsp_networks['learning_scheme']
         if (_trace_gsp_scheme != 'DDPG' or model.recurrent_gsp or model.attention_gsp
@@ -570,6 +573,24 @@ if _instrument_trace:
     log.info("INSTRUMENT_TRACE ENGAGED path=%s max_steps=%d", _trace_path, _trace_max_steps)
 else:
     log.info("INSTRUMENT_TRACE: off")
+
+
+def _trace_record_learn():
+    _trace.record_learn(
+        model.networks['learn_step_counter'],
+        -1 if _trace_gsp_attempts is None else model.gsp_networks['learn_step_counter'],
+        -1 if _trace_gsp_attempts is None else _trace_gsp_attempts.count)
+
+
+def _trace_weights_digest():
+    # Mirrors the files Actor.save_model writes for the traced configuration
+    # (DQN/DDQN actor, stateless DDPG GSP head), keyed by checkpoint suffix.
+    nets = {model.networks['q_eval'].name: model.networks['q_eval']}
+    if config['GSP']:
+        for key in ('actor', 'target_actor', 'critic', 'target_critic'):
+            net = model.gsp_networks[key]
+            nets[net.name + '_intention'] = net
+    return checkpoint_digest({name: net.state_dict() for name, net in nets.items()})
 
 
 def _as_pred_vec(ctde_gsp, i, k):
@@ -738,6 +759,24 @@ if _gsp_eval_stats_warmup_eps > 0 and test_mode:
             "warm-up active with --best_gsp_ckpt: stats will be warmed on "
             "the snapshot head's predictions"
         )
+# A cold standardizer (count == 0) is the identity transform: the actor would
+# act on the raw feature it was never trained on (2026-07-10 incident). The
+# explicit warm-up burn-in is the only sanctioned cold start at eval; anything
+# else (missing / unreadable / never-updated stats) fails loud here.
+if test_mode:
+    for _m in (models if args.independent_learning else [model]):
+        _stats = getattr(_m, 'gsp_feature_stats', None)
+        if _stats is None:
+            continue
+        if _stats.count == 0 and _gsp_eval_stats_warmup_eps == 0:
+            raise RuntimeError(
+                f"GSP feature standardizer is COLD at eval (count=0) after loading "
+                f"{model_file_path}: no training stats were restored, so standardize() "
+                f"would be the identity. Use a checkpoint with *_feature_stats.npz or "
+                f"set GSP_EVAL_FEATURE_STATS_WARMUP_EPISODES > 0")
+        log.info("GSP feature standardizer ENGAGED at eval: count=%d mean=%s std=%s "
+                 "warmup_eps=%d", _stats.count, _stats.mean, _stats.std,
+                 _gsp_eval_stats_warmup_eps)
 
 # M4 — candidate-target logging (GSP_LOG_CANDIDATE_TARGETS).
 # When 1, all four candidate GSP targets (delta_theta, future_prox, cyl_kin Δx/Δy/Δθ,
@@ -1087,23 +1126,6 @@ try:
                     time_steps += 1
                     robot_failures = []
 
-                    # INSTRUMENT_TRACE: agent_states[i] is the exact array the
-                    # acting call below receives (per-robot or batched path);
-                    # next_heading_gsp[i] is the (post-ablation) value it was
-                    # spliced from.
-                    if _trace is not None:
-                        _trace_ablation_mode = 'none' if _in_stats_warmup else _gsp_eval_ablate_pred
-                        for i in range(Utility.params['num_robots']):
-                            _trace.record_act(
-                                time_steps, i, id(model.networks), agent_states[i],
-                                None if _trace_pred is None else _trace_pred[i],
-                                slice(len(_actor_env_obs[i]), len(_actor_env_obs[i]) + _gsp_K)
-                                if config['GSP'] else None,
-                                test_mode,
-                                None if _trace_noise is None else _trace_noise[i],
-                                next_heading_gsp[i] if config['GSP'] else None,
-                                _trace_ablation_mode)
-
                     # #53-B: one stacked forward for all robots when the
                     # batched gate is on and no robot is failed this step
                     # (bool(f) mirrors choose_agent_action's `if failures:`
@@ -1174,6 +1196,29 @@ try:
                                 action, action_num = model.choose_agent_action(agent_states[i], failures[i], test_mode)
                             actions_to_take.append(action)
                             actions.append(action_num)
+
+                    # INSTRUMENT_TRACE: agent_states[i] is the exact array the
+                    # acting call above received (per-robot or batched path);
+                    # next_heading_gsp[i] is the (post-ablation) value it was
+                    # spliced from; actions[i] is the action it chose and actor_greedy
+                    # the exploration-free argmax of q_eval on the same input.
+                    if _trace is not None:
+                        _trace_ablation_mode = 'none' if _in_stats_warmup else _gsp_eval_ablate_pred
+                        _trace_stats = stats_snapshot(getattr(model, 'gsp_feature_stats', None))
+                        for i in range(Utility.params['num_robots']):
+                            _trace.record_act(
+                                time_steps, i, id(model.networks), agent_states[i],
+                                None if _trace_pred is None else _trace_pred[i],
+                                slice(len(_actor_env_obs[i]), len(_actor_env_obs[i]) + _gsp_K)
+                                if config['GSP'] else None,
+                                test_mode,
+                                None if _trace_noise is None else _trace_noise[i],
+                                next_heading_gsp[i] if config['GSP'] else None,
+                                _trace_ablation_mode,
+                                actor_action=actions[i],
+                                actor_greedy=model.DQN_DDQN_choose_action(
+                                    agent_states[i], model.networks),
+                                feature_stats=_trace_stats)
 
                     old_failures = failures[:]
                     # Take Step
@@ -2347,6 +2392,8 @@ try:
                             )
                         _goal_logical_done = True
 
+                    if test_mode and _trace is not None:
+                        _trace_record_learn()
                     if train_mode and config['LEARNING_SCHEME'] != 'None':
                         if time_steps % learn_every == 0:
                             if args.independent_learning:
@@ -2383,12 +2430,7 @@ try:
                             else:
                                 loss = model.learn()
                                 if _trace is not None:
-                                    _trace.record_learn(
-                                        model.networks['learn_step_counter'],
-                                        -1 if _trace_gsp_attempts is None
-                                        else model.gsp_networks['learn_step_counter'],
-                                        -1 if _trace_gsp_attempts is None
-                                        else _trace_gsp_attempts.count)
+                                    _trace_record_learn()
                                 if isinstance(loss, tuple):
                                     loss = loss[0]
                                 gsp_step_loss = getattr(model, "last_gsp_loss", None)
@@ -2824,7 +2866,7 @@ try:
                             if _trace.episode != ep_counter:
                                 raise RuntimeError(
                                     f"INSTRUMENT_TRACE episode {_trace.episode} != ep_counter {ep_counter}")
-                            _trace.close()
+                            _trace.close(weights_digest=_trace_weights_digest())
                         ep_counter += 1
 
                         # Send acknowledgment

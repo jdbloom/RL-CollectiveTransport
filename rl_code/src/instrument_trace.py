@@ -1,9 +1,12 @@
+import hashlib
 import os
 
 import numpy as np
 
 NO_SLOT = (-1, -1)
-_ACT_DTYPES = {"policy_id": np.int64, "ablation_mode": np.str_}
+_ACT_DTYPES = {"policy_id": np.int64, "ablation_mode": np.str_,
+               "actor_action": np.int64, "actor_greedy": np.int64}
+NO_ACTION = -1
 
 
 class TraceWriter:
@@ -17,12 +20,14 @@ class TraceWriter:
     def _reset(self):
         self._act = {k: [] for k in ("step", "robot", "policy_id", "actor_input", "gsp_pred",
                                      "gsp_slot", "test_mode", "pred_noise", "gsp_used",
-                                     "ablation_mode")}
+                                     "ablation_mode", "actor_action", "actor_greedy",
+                                     "feature_stats")}
         self._learn = {k: [] for k in ("actor_step", "gsp_step", "gsp_attempt")}
 
     def record_act(self, step: int, robot: int, policy_id: int, actor_input: np.ndarray,
                    gsp_pred, gsp_slot, test_mode: bool, pred_noise, gsp_used,
-                   ablation_mode: str):
+                   ablation_mode: str, actor_action=None, actor_greedy=None,
+                   feature_stats=None):
         if step > self.max_steps:
             raise RuntimeError(
                 f"INSTRUMENT_TRACE: step {step} exceeds max_steps {self.max_steps}")
@@ -36,15 +41,19 @@ class TraceWriter:
         self._act["pred_noise"].append(_vector(pred_noise))
         self._act["gsp_used"].append(_vector(gsp_used))
         self._act["ablation_mode"].append(str(ablation_mode))
+        self._act["actor_action"].append(NO_ACTION if actor_action is None else int(actor_action))
+        self._act["actor_greedy"].append(NO_ACTION if actor_greedy is None else int(actor_greedy))
+        self._act["feature_stats"].append(_vector(feature_stats))
 
     def record_learn(self, actor_step: int, gsp_step: int, gsp_attempt: int):
         self._learn["actor_step"].append(int(actor_step))
         self._learn["gsp_step"].append(int(gsp_step))
         self._learn["gsp_attempt"].append(int(gsp_attempt))
 
-    def close(self) -> str:
+    def close(self, weights_digest: str | None = None) -> str:
         arrays = {k: np.asarray(v, dtype=_ACT_DTYPES.get(k))
                   for k, v in self._act.items()}
+        arrays["weights_digest"] = np.array(["" if weights_digest is None else weights_digest])
         arrays.update({k: np.asarray(v, dtype=np.int64) for k, v in self._learn.items()})
         arrays["episode"] = np.full(len(self._act["step"]), self.episode, dtype=np.int64)
         arrays["learn_episode"] = np.full(len(self._learn["actor_step"]), self.episode,
@@ -66,6 +75,24 @@ class CallCounter:
             return original(*args, **kwargs)
 
         setattr(obj, method_name, counted)
+
+
+def checkpoint_digest(state_dicts) -> str:
+    h = hashlib.sha256()
+    for name in sorted(state_dicts):
+        h.update(name.encode())
+        sd = state_dicts[name]
+        for key in sorted(sd):
+            t = sd[key].detach().cpu().contiguous()
+            h.update(f"{key}|{t.dtype}|{tuple(t.shape)}".encode())
+            h.update(t.numpy().tobytes())
+    return h.hexdigest()
+
+
+def stats_snapshot(stats):
+    if stats is None:
+        return None
+    return np.concatenate(([float(stats.count)], stats.mean, stats.std))
 
 
 def _vector(x) -> np.ndarray:
