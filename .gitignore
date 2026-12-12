@@ -16,6 +16,5 @@ argos/argos/*
 *.bdb
 *.bo
 *.fasl
-*.pyc.DS_Store
-
-tests/integration/cert/__pycache__/
+*.pyc
+.DS_Store
