@@ -41,6 +41,26 @@ def test_episode_arrays_targets_and_alignment():
     assert np.allclose(out["a"][:n_steps], np.stack([pb[:n_steps, 0], pb[:n_steps, 3], pb[:n_steps, 1]], 1))
 
 
+def test_neighbour_wrap_for_last_robot():
+    tr = _trace()
+    out = tg.episode_arrays(tr, "ep")
+    n = T - 99
+    obs = tr["actor_input"].reshape(T, R, OBS_DIM)
+    assert np.allclose(out["b"][3 * n:], obs[:n, 3])
+    assert np.allclose(out["c"][3 * n:], np.hstack([obs[:n, 2], obs[:n, 0]]))
+    pb = tr["prox_filtered"]
+    assert np.allclose(out["a"][3 * n:], np.stack([pb[:n, 3], pb[:n, 2], pb[:n, 0]], 1))
+
+
+def test_wrong_bootstrap_count_and_prox_width_rejected():
+    with pytest.raises(ValueError, match="bootstraps"):
+        tg.evaluate(_synthetic(0), n_boot=50, n_perm=200)
+    tr = _trace()
+    tr["prox_filtered"] = tr["prox_filtered"][:, :3]
+    with pytest.raises(ValueError, match="prox_filtered"):
+        tg.episode_arrays(tr, "ep")
+
+
 def test_wraparound_heading():
     assert np.isclose(tg.wrap_rad(np.array(1.0), np.array(359.0)), np.radians(2.0))
 
@@ -72,8 +92,8 @@ def _synthetic(seed):
 
 
 def test_grid_finds_only_the_neighbour_dependent_target():
-    disc = tg.evaluate(_synthetic(0), n_boot=200, n_perm=200, models=("ridge",))
-    conf = tg.evaluate(_synthetic(1), n_boot=200, n_perm=200, models=("ridge",))
+    disc = tg.evaluate(_synthetic(0), n_boot=200, n_perm=200, allow_n_boot=True, models=("ridge",))
+    conf = tg.evaluate(_synthetic(1), n_boot=200, n_perm=200, allow_n_boot=True, models=("ridge",))
     cells = disc["models"]["ridge"]
     assert tg.cell_pass(cells[tg.TARGETS[0]]) and cells[tg.TARGETS[0]]["gain"] > 0.4
     assert not tg.cell_pass(cells[tg.TARGETS[1]]) and cells[tg.TARGETS[1]]["r2_b"] > 0.9
@@ -86,22 +106,22 @@ def test_grid_finds_only_the_neighbour_dependent_target():
 def test_mlp_recovers_nonlinear_neighbour_signal():
     d = _synthetic(2)
     d["y"][:, 0] = np.abs(d["c"][:, 0])
-    cell = tg.evaluate(d, n_boot=100, n_perm=200, models=("mlp",))["models"]["mlp"][tg.TARGETS[0]]
+    cell = tg.evaluate(d, n_boot=100, n_perm=200, allow_n_boot=True, models=("mlp",))["models"]["mlp"][tg.TARGETS[0]]
     assert tg.cell_pass(cell)
 
 
 def test_verdict_invalid_on_control_leak_and_fail_without_confirmation():
-    disc = tg.evaluate(_synthetic(0), n_boot=200, n_perm=200, models=("ridge",))
+    disc = tg.evaluate(_synthetic(0), n_boot=200, n_perm=200, allow_n_boot=True, models=("ridge",))
     noise = _synthetic(1)
     noise["y"][:, 0] = np.random.default_rng(9).normal(size=len(noise["y"]))
-    conf = tg.evaluate(noise, n_boot=200, n_perm=200, models=("ridge",))
+    conf = tg.evaluate(noise, n_boot=200, n_perm=200, allow_n_boot=True, models=("ridge",))
     assert tg.grid_verdict(disc, conf)["verdict"] == "FAIL"
     leak = _synthetic(3)
     leak["y"][:, -1] = leak["c"][:, 0]
-    bad = tg.evaluate(leak, n_boot=200, n_perm=200, models=("ridge",))
+    bad = tg.evaluate(leak, n_boot=200, n_perm=200, allow_n_boot=True, models=("ridge",))
     assert tg.grid_verdict(bad, conf)["verdict"] == "INVALID"
 
 
 def test_too_few_permutations_rejected():
     with pytest.raises(ValueError, match="permutations"):
-        tg.evaluate(_synthetic(0), n_boot=10, n_perm=10)
+        tg.evaluate(_synthetic(0), n_boot=1000, n_perm=10)

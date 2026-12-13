@@ -17,6 +17,7 @@ TARGETS = ([f"dtheta_{k}" for k in HORIZONS] + [f"disp_{k}" for k in HORIZONS]
 THRESHOLD = 0.05
 CONTROL_CI_HIGH = 0.02
 MIN_PERMS = 200
+N_BOOT = 1000
 MLP_HIDDEN = 512
 MLP_EPOCHS = 5
 MLP_BATCH = 4096
@@ -42,6 +43,9 @@ def episode_arrays(tr: dict, name: str) -> dict:
     rew = np.full((last_act + 1, n_robots), np.nan)
     rew[tr["rew_step"], tr["rew_robot"]] = tr["env_reward"]
     theta, xy, pbar = tr["obj_heading"], tr["obj_xy"], tr["prox_filtered"]
+    if pbar.shape[1] != n_robots:
+        raise ValueError(f"{name}: prox_filtered has {pbar.shape[1]} columns but act rows "
+                         f"have {n_robots} robots")
     last_env = int(env_step[-1])
     steps = np.arange(1, min(last_act - 1, last_env - MAX_K + 1) + 1)
     if steps.size == 0:
@@ -64,6 +68,8 @@ def episode_arrays(tr: dict, name: str) -> dict:
         y[f"ret_{k}"] = r
     y["label_now"] = np.array([gsp_label(a, b) for a, b in zip(theta[t], theta[t + 1])])
     keep = np.all([np.isfinite(v) for v in y.values()], axis=0)
+    if not keep.all():
+        print(f"ROWS DROPPED beyond the t+{MAX_K} rule: {int((~keep).sum())} steps in {name}")
     out = {"a": [], "b": [], "c": [], "y": []}
     for i in range(n_robots):
         left, right = (i - 1) % n_robots, (i + 1) % n_robots
@@ -144,9 +150,12 @@ def _gain(s_b, s_c, n_boot):
             "ci_low": float(lo), "ci_high": float(hi)}
 
 
-def evaluate(data: dict, n_boot: int, n_perm: int, models=("ridge", "mlp")) -> dict:
+def evaluate(data: dict, n_boot: int, n_perm: int, models=("ridge", "mlp"),
+             allow_n_boot: bool = False) -> dict:
     if n_perm < MIN_PERMS:
         raise ValueError(f"pre-registered grid needs >= {MIN_PERMS} permutations, got {n_perm}")
+    if n_boot != N_BOOT and not allow_n_boot:
+        raise ValueError(f"pre-registered grid needs exactly {N_BOOT} bootstraps, got {n_boot}")
     groups, y = data["groups"], data["y"]
     train, test = split_episodes(groups)
     bc = np.hstack([data["b"], data["c"]])
@@ -217,7 +226,8 @@ def main(argv=None):
     ap.add_argument("--n-perm", type=int, required=True)
     ap.add_argument("--out", required=True)
     args = ap.parse_args(argv)
-    if set(map(str, args.discovery)) & set(map(str, args.confirmation)):
+    if ({Path(p).resolve() for p in args.discovery}
+            & {Path(p).resolve() for p in args.confirmation}):
         raise ValueError("discovery and confirmation trace dirs overlap")
     results = {}
     for label, dirs in (("discovery", args.discovery), ("confirmation", args.confirmation)):
