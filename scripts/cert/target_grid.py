@@ -56,6 +56,8 @@ def episode_arrays(tr: dict, name: str) -> dict:
     if np.isnan(obs[1:last_act + 1]).any() or np.isnan(team_rew[1:last_act + 1]).any():
         raise ValueError(f"{name}: missing act or reward rows")
     cum = np.concatenate([[0.0], np.cumsum(team_rew[1:])])
+    cum_own = np.concatenate([np.zeros((1, n_robots)), np.cumsum(rew[1:], axis=0)])
+    ret_own = np.full((steps.size, n_robots, len(RET_HORIZONS)), np.nan)
     y = {}
     for k in HORIZONS:
         y[f"dtheta_{k}"] = wrap_rad(theta[t + k], theta[t])
@@ -66,11 +68,12 @@ def episode_arrays(tr: dict, name: str) -> dict:
         r = np.full(steps.size, np.nan)
         r[ok] = cum[hi[ok]] - cum[steps[ok] - 1]
         y[f"ret_{k}"] = r
+        ret_own[ok, :, RET_HORIZONS.index(k)] = cum_own[hi[ok]] - cum_own[steps[ok] - 1]
     y["label_now"] = np.array([gsp_label(a, b) for a, b in zip(theta[t], theta[t + 1])])
     keep = np.all([np.isfinite(v) for v in y.values()], axis=0)
     if not keep.all():
         print(f"ROWS DROPPED beyond the t+{MAX_K} rule: {int((~keep).sum())} steps in {name}")
-    out = {"a": [], "b": [], "c": [], "y": []}
+    out = {"a": [], "b": [], "c": [], "y": [], "y_own": []}
     for i in range(n_robots):
         left, right = (i - 1) % n_robots, (i + 1) % n_robots
         out["a"].append(np.stack([pbar[t, i], pbar[t, left], pbar[t, right]], axis=1)[keep])
@@ -79,22 +82,23 @@ def episode_arrays(tr: dict, name: str) -> dict:
         cols = [y[name][keep] for name in TARGETS[:-1]]
         cols.append(obs[steps + 1, i, GOAL_BEARING_INDEX][keep])
         out["y"].append(np.stack(cols, axis=1))
+        out["y_own"].append(ret_own[:, i][keep])
     return {k: np.concatenate(v) for k, v in out.items()}
 
 
 def build_grid_dataset(trace_dirs) -> dict:
-    parts = {"a": [], "b": [], "c": [], "y": [], "groups": []}
+    parts = {"a": [], "b": [], "c": [], "y": [], "y_own": [], "groups": []}
     episode = 0
     for trace_dir in trace_dirs:
         for f in _episode_files(trace_dir):
             arrays = episode_arrays(dict(np.load(f)), str(f))
             if arrays is not None:
-                for k in ("a", "b", "c", "y"):
+                for k in ("a", "b", "c", "y", "y_own"):
                     parts[k].append(arrays[k])
                 parts["groups"].append(np.full(len(arrays["y"]), episode))
             episode += 1
     data = {k: np.concatenate(v) for k, v in parts.items()}
-    for k in ("a", "b", "c", "y"):
+    for k in ("a", "b", "c", "y", "y_own"):
         if not np.isfinite(data[k]).all():
             raise ValueError(f"non-finite values in {k}")
     return data
@@ -140,18 +144,39 @@ def _sums(y, pred, groups):
     return [_episode_sums(y[:, j], pred[:, j], groups) for j in range(y.shape[1])]
 
 
-def _gain(s_b, s_c, n_boot):
+def _delta(s_b, s_c, floor):
+    base = _r2(s_b)
+    return _r2(s_c) - (np.maximum(base, 0.0) if floor else base)
+
+
+def _gain(s_b, s_c, n_boot, floor=False):
     pick = np.random.default_rng(BOOT_SEED).integers(0, s_b.shape[0],
                                                      size=(n_boot, s_b.shape[0]))
-    boot = _r2(s_c[pick].sum(1)) - _r2(s_b[pick].sum(1))
+    boot = _delta(s_b[pick].sum(1), s_c[pick].sum(1), floor)
     lo, hi = np.percentile(boot, [2.5, 97.5])
     r2_b, r2_c = float(_r2(s_b.sum(0))), float(_r2(s_c.sum(0)))
-    return {"r2_b": r2_b, "r2_c": r2_c, "gain": r2_c - r2_b,
+    return {"r2_b": r2_b, "r2_c": r2_c, "gain": float(_delta(s_b.sum(0), s_c.sum(0), floor)),
             "ci_low": float(lo), "ci_high": float(hi)}
 
 
+def _null(fit, data, bc_b, train, test, n_perm, floor, n_targets):
+    groups, y = data["groups"], data["y"]
+    rng = np.random.default_rng(BOOT_SEED)
+    s_b = _sums(y[test], fit(bc_b[train], y[train], bc_b[test]), groups[test])
+    null = np.empty((n_perm, n_targets))
+    for p in range(n_perm):
+        shuffled = np.hstack([bc_b, permute_across_episodes(data["c"], groups, rng)])
+        s_c = _sums(y[test], fit(shuffled[train], y[train], shuffled[test]), groups[test])
+        null[p] = [_delta(s_b[j].sum(0), s_c[j].sum(0), floor) for j in range(n_targets)]
+    return null
+
+
 def evaluate(data: dict, n_boot: int, n_perm: int, models=("ridge", "mlp"),
-             allow_n_boot: bool = False) -> dict:
+             allow_n_boot: bool = False, targets=None, floor: bool = False,
+             n_perm_mlp: int = 0) -> dict:
+    targets = TARGETS if targets is None else targets
+    if data["y"].shape[1] != len(targets):
+        raise ValueError(f"y has {data['y'].shape[1]} columns for {len(targets)} targets")
     if n_perm < MIN_PERMS:
         raise ValueError(f"pre-registered grid needs >= {MIN_PERMS} permutations, got {n_perm}")
     if n_boot != N_BOOT and not allow_n_boot:
@@ -166,23 +191,19 @@ def evaluate(data: dict, n_boot: int, n_perm: int, models=("ridge", "mlp"),
         sums = {name: _sums(y[test], fit(x[train], y[train], x[test]), groups[test])
                 for name, x in (("a", data["a"]), ("b", data["b"]), ("c", bc))}
         cells = {}
-        for j, target in enumerate(TARGETS):
-            cell = _gain(sums["b"][j], sums["c"][j], n_boot)
+        for j, target in enumerate(targets):
+            cell = _gain(sums["b"][j], sums["c"][j], n_boot, floor)
             cell["r2_a"] = float(_r2(sums["a"][j].sum(0)))
             cells[target] = cell
         result["models"][model] = cells
     if "ridge" in result["models"]:
-        rng = np.random.default_rng(BOOT_SEED)
-        null = np.empty((n_perm, len(TARGETS)))
-        s_b = _sums(y[test], ridge_predict(data["b"][train], y[train], data["b"][test]),
-                    groups[test])
-        for p in range(n_perm):
-            shuffled = np.hstack([data["b"], permute_across_episodes(data["c"], groups, rng)])
-            s_c = _sums(y[test], ridge_predict(shuffled[train], y[train], shuffled[test]),
-                        groups[test])
-            null[p] = [_r2(s_c[j].sum(0)) - _r2(s_b[j].sum(0)) for j in range(len(TARGETS))]
-        for j, target in enumerate(TARGETS):
+        null = _null(ridge_predict, data, data["b"], train, test, n_perm, floor, len(targets))
+        for j, target in enumerate(targets):
             result["models"]["ridge"][target]["null_p95"] = float(np.percentile(null[:, j], 95))
+    if "mlp" in result["models"] and n_perm_mlp:
+        null = _null(mlp_predict, data, data["b"], train, test, n_perm_mlp, floor, len(targets))
+        for j, target in enumerate(targets):
+            result["models"]["mlp"][target]["null_max"] = float(null[:, j].max())
     return result
 
 
