@@ -4,13 +4,15 @@ from pathlib import Path
 import numpy as np
 
 from scripts.cert.probe_dataset import dump_strict_json
+from scripts.cert import target_grid as tg
 from scripts.cert.target_grid import (CONTROL_CI_HIGH, HORIZONS, RET_HORIZONS, TARGETS,
-                                      THRESHOLD, build_grid_dataset, evaluate)
+                                      THRESHOLD, build_grid_dataset)
 
 TARGETS_B = ([f"dtheta_{k}" for k in HORIZONS] + [f"disp_{k}" for k in HORIZONS]
              + [f"ret_own_{k}" for k in RET_HORIZONS] + ["label_now", "control"])
-MIN_PERMS_MLP = 20
-MIN_SEEDS = 3
+N_PERM_RIDGE = 200
+N_PERM_MLP = 20
+N_SEEDS = 3
 NULL_KEY = {"ridge": "null_p95", "mlp": "null_max"}
 
 
@@ -28,8 +30,8 @@ def cell_pass_b(cell: dict, model: str) -> bool:
 
 
 def verdict_b(per_seed: dict) -> dict:
-    if len(per_seed) < MIN_SEEDS:
-        raise ValueError(f"pre-registered rule needs >= {MIN_SEEDS} seeds, got {len(per_seed)}")
+    if len(per_seed) != N_SEEDS:
+        raise ValueError(f"pre-registered rule needs exactly {N_SEEDS} seeds, got {len(per_seed)}")
     reasons = []
     for seed, res in per_seed.items():
         for model, cells in res["models"].items():
@@ -65,18 +67,24 @@ def main(argv=None):
     ap.add_argument("--n-perm-mlp", type=int, required=True)
     ap.add_argument("--out", required=True)
     args = ap.parse_args(argv)
-    if args.n_perm_mlp < MIN_PERMS_MLP:
-        raise ValueError(f"pre-registered rule needs >= {MIN_PERMS_MLP} MLP permutations, "
+    if args.n_perm_mlp != N_PERM_MLP:
+        raise ValueError(f"pre-registered rule needs exactly {N_PERM_MLP} MLP permutations, "
                          f"got {args.n_perm_mlp}")
-    if len({Path(p).resolve() for p in args.seeds}) != len(args.seeds):
-        raise ValueError("the same seed directory was given twice")
+    if args.n_perm != N_PERM_RIDGE:
+        raise ValueError(f"pre-registered rule needs exactly {N_PERM_RIDGE} ridge permutations, "
+                         f"got {args.n_perm}")
+    if len(args.seeds) != N_SEEDS:
+        raise ValueError(f"pre-registered rule needs exactly {N_SEEDS} seeds, "
+                         f"got {len(args.seeds)}")
+    if len({Path(p).resolve().name for p in args.seeds}) != len(args.seeds):
+        raise ValueError("two seed directories share a name")
     per_seed = {}
     for d in args.seeds:
         trace_dirs = sorted(str(p) for p in Path(d).glob("*/trace"))
         if not trace_dirs:
             raise ValueError(f"no */trace dirs under {d}")
-        res = evaluate(own_return_dataset(trace_dirs), args.n_boot, args.n_perm,
-                       targets=TARGETS_B, floor=True, n_perm_mlp=args.n_perm_mlp)
+        res = tg.evaluate(own_return_dataset(trace_dirs), args.n_boot, args.n_perm,
+                          targets=TARGETS_B, floor=True, n_perm_mlp=args.n_perm_mlp)
         res["trace_dirs"] = trace_dirs
         per_seed[Path(d).name] = res
         print(f"done {Path(d).name}", flush=True)
