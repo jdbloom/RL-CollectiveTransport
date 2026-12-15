@@ -36,13 +36,6 @@ MIN_BEATING = 2
 MIN_EPISODES = 2
 BOOT_SEED = 1
 TIMEOUT_PER_EPISODE_S = 3600
-
-
-def fail_message(offset: int) -> str:
-    return f"offset {offset} starves the head"
-
-
-FAIL_MESSAGE = fail_message(OFFSET)
 PERSIST_MARGIN = 0.1
 DESIGN_EPISODE_TIME = 4500
 PRIMARY_LABEL = "primary (pre-registered): head beats constant-mean AND persistence"
@@ -57,6 +50,10 @@ HEAD_UPDATES = re.compile(r"GSP offset=(\d+) head_updates_per_episode=(\d+) atte
 LEARN_STEPS = re.compile(r"^Agent \d+ reward \S+ epsilon:\S+ steps: (\d+)$", re.MULTILINE)
 POOL_META = ("arm", "episode_time", "config")
 DIFFS = ("head_minus_const", "head_minus_persist")
+
+
+def fail_message(offset: int) -> str:
+    return f"offset {offset} starves the head"
 
 
 def eval_seed(train_seed: int, k: int) -> int:
@@ -384,7 +381,7 @@ def evaluate(out: Path, base: dict, seed: int, model_dir: Path, model_num: int,
             "eval_seeds": eval_seeds, "seconds_per_episode": seconds}
 
 
-def _check_design(summaries, trains, offset):
+def _check_design(summaries, trains):
     seeds = sorted({s["seed"] for _, s in summaries})
     if seeds != list(SEEDS):
         raise ValueError(f"pre-registered design needs seeds {list(SEEDS)}, got {seeds}")
@@ -408,8 +405,6 @@ def _check_design(summaries, trains, offset):
                          f"{DESIGN_EPISODE_TIME}, got eval {eval_time} and train "
                          f"{[t['episode_time'] for t in trains]}")
     for t in trains:
-        if t["offset"] != offset:
-            raise ValueError(f"train seed {t['seed']}: offset {t['offset']} != {offset}")
         if t["episodes"] != TRAIN_EPISODES:
             raise ValueError(f"train seed {t['seed']}: {t['episodes']} episodes, pre-registered "
                              f"design needs {TRAIN_EPISODES} episodes")
@@ -446,8 +441,11 @@ def report(eval_dirs, train_dirs, n_boot: int, design: bool = True,
                                  f"offset {OFFSET}), report offset is {offset}")
         elif s["offset"] != offset:
             raise ValueError(f"{d}: eval offset {s['offset']} != {offset}")
+    for t in trains:
+        if t["offset"] != offset:
+            raise ValueError(f"train seed {t['seed']}: offset {t['offset']} != {offset}")
     if design:
-        _check_design(summaries, trains, offset)
+        _check_design(summaries, trains)
     episode_time = int(summaries[0][1]["episode_time"])
     curves = {}
     for d, s in sorted(summaries, key=lambda x: (x[1]["seed"], x[1]["model_num"])):

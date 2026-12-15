@@ -9,7 +9,7 @@ import torch
 import yaml
 
 from scripts.cert import head_skill
-from scripts.cert.head_skill import (EVAL_POINTS, FAIL_MESSAGE, LEARN_STEPS,
+from scripts.cert.head_skill import (EVAL_POINTS, LEARN_STEPS,
                                      SECONDARY_LABEL, SEEDS, eval_seed, evaluate, head_dataset,
                                      head_skill_metrics, head_updates, main, point_status,
                                      report, verdict12, verdict12_secondary)
@@ -269,8 +269,7 @@ def test_secondary_ignores_persistence():
 def test_secondary_fail_message():
     v = verdict12_secondary(_three(_final(_metrics()), _final(_metrics(dc=-0.1)),
                                    _final(_metrics(lc=0.0))))
-    assert v["verdict"] == "FAIL" and v["message"] == FAIL_MESSAGE
-    assert FAIL_MESSAGE == "offset 1000 starves the head"
+    assert v["verdict"] == "FAIL" and v["message"] == "offset 1000 starves the head"
 
 
 def test_secondary_invalid_and_nonfinite():
@@ -638,7 +637,7 @@ def test_report_offset_override_flows_to_json_and_fail_message(tmp_path):
     assert r["offset"] == 500
     assert r["secondary"]["verdict"] in ("PASS", "FAIL")
     assert head_skill.fail_message(500) == "offset 500 starves the head"
-    assert head_skill.fail_message(1000) == FAIL_MESSAGE
+    assert head_skill.fail_message(1000) == "offset 1000 starves the head"
     final = _three(_final(_metrics()), _final(_metrics(dc=-0.1)), _final(_metrics(dc=-0.1)))
     assert verdict12_secondary(final, offset=500)["message"] == "offset 500 starves the head"
 
@@ -759,3 +758,22 @@ def test_metrics_corr_is_none_when_a_std_is_zero(const):
     assert m["pred_label_corr"] is None
     assert m["pred_std"] == 0.0 if const == "pred" else m["label_std"] == 0.0
     assert math.isfinite(m["pred_std"]) and math.isfinite(m["label_std"])
+
+
+def test_report_train_offset_checked_with_design_check_off(tmp_path):
+    evals, trains = _design(tmp_path, seeds=(2000,), points=(0,), n_episodes=2,
+                            train_offset=500)
+    with pytest.raises(ValueError, match="train seed 2000: offset 500 != 1000"):
+        report(evals, trains, n_boot=50, design=False)
+
+
+def test_cli_eval_passes_offset(tmp_path, monkeypatch):
+    cfg = tmp_path / "c.yml"
+    cfg.write_text("EPISODE_TIME: 12\n")
+    got = []
+    monkeypatch.setattr(head_skill, "evaluate", lambda *a, **k: got.append(k) or {})
+    base = ["eval", "--config", str(cfg), "--seed", "1", "--episodes", "1", "--model-dir", "m",
+            "--model-num", "50", "--out", str(tmp_path / "o")]
+    main(base)
+    main(base + ["--offset", "100"])
+    assert got[0]["offset"] == 1000 and got[1]["offset"] == 100
