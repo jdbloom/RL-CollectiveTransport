@@ -24,7 +24,6 @@ from src.instrument_trace import checkpoint_digest  # noqa: E402
 
 ARM = "GSP-N"
 OFFSET = 1000
-OVERRIDES = {"GSP_LEARNING_FREQUENCY": OFFSET}
 EVAL_POINTS = (50, 100, 150, 200, 250, 290)
 FINAL_POINT = 290
 EVAL_EPISODES = 5
@@ -37,7 +36,13 @@ MIN_BEATING = 2
 MIN_EPISODES = 2
 BOOT_SEED = 1
 TIMEOUT_PER_EPISODE_S = 3600
-FAIL_MESSAGE = f"offset {OFFSET} starves the head"
+
+
+def fail_message(offset: int) -> str:
+    return f"offset {offset} starves the head"
+
+
+FAIL_MESSAGE = fail_message(OFFSET)
 PERSIST_MARGIN = 0.1
 DESIGN_EPISODE_TIME = 4500
 PRIMARY_LABEL = "primary (pre-registered): head beats constant-mean AND persistence"
@@ -58,8 +63,8 @@ def eval_seed(train_seed: int, k: int) -> int:
     return train_seed * EVAL_SEED_STRIDE + EVAL_SEED_BASE + k
 
 
-def _config(base: dict, episode_time: int | None, trace: bool) -> dict:
-    config = {**base, **OVERRIDES, "INSTRUMENT_TRACE": trace}
+def _config(base: dict, episode_time: int | None, trace: bool, offset: int) -> dict:
+    config = {**base, "GSP_LEARNING_FREQUENCY": offset, "INSTRUMENT_TRACE": trace}
     if episode_time is not None:
         config["EPISODE_TIME"] = episode_time
     arm, _ = actor_input_layout(config, OBS_DIM, 1)
@@ -206,6 +211,11 @@ def head_skill_metrics(data: dict, n_boot: int) -> dict:
             else (float("nan"), float("nan"))
         out[name] = {"point": r2["head"] - r2[name.split("_")[-1]],
                      "ci_low": float(lo), "ci_high": float(hi)}
+    label_std, pred_std = float(np.std(y)), float(np.std(data["pred"]))
+    out["label_std"] = label_std
+    out["pred_std"] = pred_std
+    out["pred_label_corr"] = None if label_std == 0 or pred_std == 0 \
+        else float(np.corrcoef(data["pred"], y)[0, 1])
     out["saturated_frac"] = float(np.mean(np.abs(data["y_steps"]) >= 1.0))
     out["robot_spread_mean"] = float(np.mean(data["robot_spread"]))
     out["robot_identical_frac"] = float(np.mean(data["robot_spread"] == 0.0))
@@ -276,19 +286,20 @@ def verdict12(final: dict, design: bool = True) -> dict:
     return v
 
 
-def verdict12_secondary(final: dict, design: bool = True) -> dict:
-    return _verdict(final, ("head_minus_const",), SECONDARY_LABEL, FAIL_MESSAGE, design)
+def verdict12_secondary(final: dict, design: bool = True, offset: int = OFFSET) -> dict:
+    return _verdict(final, ("head_minus_const",), SECONDARY_LABEL, fail_message(offset), design)
 
 
-def train(out: Path, base: dict, seed: int, episodes: int, episode_time: int | None) -> dict:
-    config = _config(base, episode_time, False)
+def train(out: Path, base: dict, seed: int, episodes: int, episode_time: int | None,
+          offset: int = OFFSET) -> dict:
+    config = _config(base, episode_time, False, offset)
     start = time.monotonic()
     run = launch(out, config, episodes, seed, False, None, None, None, None,
                  episodes * TIMEOUT_PER_EPISODE_S)
     seconds = time.monotonic() - start
     if f"GSP ENGAGED arm={ARM}" not in run.log_text:
         raise RuntimeError(f"{run.run_dir}: Main did not log 'GSP ENGAGED arm={ARM}'")
-    updates = head_updates(run.log_text, OFFSET)
+    updates = head_updates(run.log_text, offset)
     if len(updates) != episodes:
         raise RuntimeError(f"{run.run_dir}: {len(updates)} head-update lines for "
                            f"{episodes} episodes")
@@ -297,7 +308,7 @@ def train(out: Path, base: dict, seed: int, episodes: int, episode_time: int | N
         raise RuntimeError(f"{run.run_dir}: Main printed no learn step counter")
     per_ep = [u["updates"] for u in updates]
     return {"run_dir": run.run_dir.name, "seed": seed, "episodes": episodes,
-            "episode_time": int(config["EPISODE_TIME"]), "offset": OFFSET,
+            "episode_time": int(config["EPISODE_TIME"]), "offset": offset,
             "actor_learn_steps": int(printed[-1]), "head_updates": updates,
             "head_updates_total": sum(per_ep),
             "head_updates_per_episode_mean": float(np.mean(per_ep)),
@@ -341,8 +352,8 @@ def _check_provenance(run, full: str, head: str):
 
 
 def evaluate(out: Path, base: dict, seed: int, model_dir: Path, model_num: int,
-             n_episodes: int, episode_time: int | None) -> dict:
-    config = _config(base, episode_time, True)
+             n_episodes: int, episode_time: int | None, offset: int = OFFSET) -> dict:
+    config = _config(base, episode_time, True, offset)
     train_seed = _train_seed(model_dir)
     if train_seed != seed:
         raise ValueError(f"{model_dir}: train seed {train_seed} != --seed {seed}")
@@ -367,12 +378,13 @@ def evaluate(out: Path, base: dict, seed: int, model_dir: Path, model_num: int,
         eval_seeds.append(eval_seed(seed, k))
     return {"arm": ARM, "seed": seed, "train_seed": train_seed, "model_dir": str(model_dir),
             "model_num": model_num, "checkpoint_digest": full, "checkpoint_head_digest": head,
-            "episode_time": int(config["EPISODE_TIME"]), "n_episodes": n_episodes,
+            "episode_time": int(config["EPISODE_TIME"]), "offset": offset,
+            "n_episodes": n_episodes,
             "n_crashed": len(errors), "errors": errors, "trace_dirs": trace_dirs,
             "eval_seeds": eval_seeds, "seconds_per_episode": seconds}
 
 
-def _check_design(summaries, trains):
+def _check_design(summaries, trains, offset):
     seeds = sorted({s["seed"] for _, s in summaries})
     if seeds != list(SEEDS):
         raise ValueError(f"pre-registered design needs seeds {list(SEEDS)}, got {seeds}")
@@ -396,8 +408,8 @@ def _check_design(summaries, trains):
                          f"{DESIGN_EPISODE_TIME}, got eval {eval_time} and train "
                          f"{[t['episode_time'] for t in trains]}")
     for t in trains:
-        if t["offset"] != OFFSET:
-            raise ValueError(f"train seed {t['seed']}: offset {t['offset']} != {OFFSET}")
+        if t["offset"] != offset:
+            raise ValueError(f"train seed {t['seed']}: offset {t['offset']} != {offset}")
         if t["episodes"] != TRAIN_EPISODES:
             raise ValueError(f"train seed {t['seed']}: {t['episodes']} episodes, pre-registered "
                              f"design needs {TRAIN_EPISODES} episodes")
@@ -408,7 +420,8 @@ def _check_design(summaries, trains):
                              f"run {run_dir}")
 
 
-def report(eval_dirs, train_dirs, n_boot: int, design: bool = True) -> dict:
+def report(eval_dirs, train_dirs, n_boot: int, design: bool = True,
+           offset: int = OFFSET) -> dict:
     summaries = [(Path(d), json.loads((Path(d) / "eval.json").read_text())) for d in eval_dirs]
     trains = [json.loads((Path(d) / "train.json").read_text()) for d in train_dirs]
     for d, t in zip(train_dirs, trains):
@@ -426,8 +439,15 @@ def report(eval_dirs, train_dirs, n_boot: int, design: bool = True) -> dict:
         if len(s["trace_dirs"]) != s["n_episodes"] - s["n_crashed"]:
             raise ValueError(f"{d}: {len(s['trace_dirs'])} trace dirs for {s['n_episodes']} "
                              f"episodes with {s['n_crashed']} crashed")
+    for d, s in summaries:
+        if "offset" not in s:
+            if offset != OFFSET:
+                raise ValueError(f"{d}: eval summary has no offset (pre-offset output is "
+                                 f"offset {OFFSET}), report offset is {offset}")
+        elif s["offset"] != offset:
+            raise ValueError(f"{d}: eval offset {s['offset']} != {offset}")
     if design:
-        _check_design(summaries, trains)
+        _check_design(summaries, trains, offset)
     episode_time = int(summaries[0][1]["episode_time"])
     curves = {}
     for d, s in sorted(summaries, key=lambda x: (x[1]["seed"], x[1]["model_num"])):
@@ -445,16 +465,23 @@ def report(eval_dirs, train_dirs, n_boot: int, design: bool = True) -> dict:
         at = [p for p in points if p["model_num"] == FINAL_POINT]
         final[seed] = at[0] if at else {"metrics": None, "n_crashed": 0, "n_episodes": 0}
     return {"design": PRE_REGISTERED if design else NOT_PRE_REGISTERED,
-            "arm": ARM, "offset": OFFSET, "final_point": FINAL_POINT,
+            "arm": ARM, "offset": offset, "final_point": FINAL_POINT,
             **{f: summaries[0][1][f] for f in POOL_META},
             "curves": curves,
             "primary": verdict12(final, design),
-            "secondary": verdict12_secondary(final, design),
+            "secondary": verdict12_secondary(final, design, offset),
             "head_updates": {str(t["seed"]): {
                 "per_episode_mean": t["head_updates_per_episode_mean"],
                 "total": t["head_updates_total"], "episodes": t["episodes"],
                 "episode_time": t["episode_time"],
                 "actor_learn_steps": t["actor_learn_steps"]} for t in trains}}
+
+
+def _offset(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"offset must be >= 1, got {value}")
+    return value
 
 
 def main(argv=None):
@@ -467,6 +494,7 @@ def main(argv=None):
         s.add_argument("--episodes", type=int, required=True)
         s.add_argument("--episode-time", type=int)
         s.add_argument("--out", required=True)
+        s.add_argument("--offset", type=_offset, default=OFFSET)
     sub.choices["eval"].add_argument("--model-dir", required=True)
     sub.choices["eval"].add_argument("--model-num", type=int, required=True)
     rp = sub.add_parser("report")
@@ -476,6 +504,7 @@ def main(argv=None):
     rp.add_argument("--design-check", choices=("on", "off"), default="on",
                     help="off only for smoke/integration runs; output is NOT PRE-REGISTERED")
     rp.add_argument("--out", required=True)
+    rp.add_argument("--offset", type=_offset, default=OFFSET)
     a = p.parse_args(argv)
 
     if a.cmd == "report":
@@ -485,17 +514,17 @@ def main(argv=None):
         if a.n_boot < MIN_BOOT:
             raise ValueError(f"pre-registered bootstrap needs >= {MIN_BOOT} draws, "
                              f"got {a.n_boot}")
-        dump_strict_json(report(a.eval, a.train, a.n_boot, design), a.out)
+        dump_strict_json(report(a.eval, a.train, a.n_boot, design, offset=a.offset), a.out)
         return
     with open(a.config) as f:
         base = yaml.safe_load(f)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     if a.cmd == "train":
-        result = train(out, base, a.seed, a.episodes, a.episode_time)
+        result = train(out, base, a.seed, a.episodes, a.episode_time, offset=a.offset)
     else:
         result = evaluate(out, base, a.seed, Path(a.model_dir), a.model_num, a.episodes,
-                          a.episode_time)
+                          a.episode_time, offset=a.offset)
     result["config"] = str(a.config)
     dump_strict_json(result, out / f"{a.cmd}.json")
 
