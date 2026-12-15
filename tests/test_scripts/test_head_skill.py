@@ -1,6 +1,7 @@
 import json
 import math
 import subprocess
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -8,7 +9,7 @@ import torch
 import yaml
 
 from scripts.cert import head_skill
-from scripts.cert.head_skill import (EVAL_POINTS, FAIL_MESSAGE, LEARN_STEPS,
+from scripts.cert.head_skill import (EVAL_POINTS, LEARN_STEPS,
                                      SECONDARY_LABEL, SEEDS, eval_seed, evaluate, head_dataset,
                                      head_skill_metrics, head_updates, main, point_status,
                                      report, verdict12, verdict12_secondary)
@@ -268,8 +269,7 @@ def test_secondary_ignores_persistence():
 def test_secondary_fail_message():
     v = verdict12_secondary(_three(_final(_metrics()), _final(_metrics(dc=-0.1)),
                                    _final(_metrics(lc=0.0))))
-    assert v["verdict"] == "FAIL" and v["message"] == FAIL_MESSAGE
-    assert FAIL_MESSAGE == "offset 1000 starves the head"
+    assert v["verdict"] == "FAIL" and v["message"] == "offset 1000 starves the head"
 
 
 def test_secondary_invalid_and_nonfinite():
@@ -464,7 +464,7 @@ def test_non_gsp_n_config_fails_loud(tmp_path):
 
 def _design(tmp_path, seeds=SEEDS, points=EVAL_POINTS, n_episodes=5, crashed=None,
             train_episodes=300, train_offset=1000, episode_time=4500,
-            train_episode_time=4500):
+            train_episode_time=4500, eval_offset=None):
     crashed = {} if crashed is None else crashed
     rng = np.random.default_rng(0)
     evals, trains = [], []
@@ -491,7 +491,8 @@ def _design(tmp_path, seeds=SEEDS, points=EVAL_POINTS, n_episodes=5, crashed=Non
                 "arm": "GSP-N", "seed": seed, "model_num": p, "episode_time": episode_time,
                 "config": "c.yml", "n_episodes": n_episodes, "n_crashed": n_crash,
                 "trace_dirs": traces, "train_seed": seed,
-                "model_dir": str(tdir / "cert_run" / "Models")}))
+                "model_dir": str(tdir / "cert_run" / "Models"),
+                **({} if eval_offset is None else {"offset": eval_offset})}))
             evals.append(d)
     return evals, trains
 
@@ -605,3 +606,174 @@ def test_dump_strict_json_is_strict_with_null_for_non_finite(tmp_path):
     text = path.read_text()
     assert "NaN" not in text and "Infinity" not in text
     assert json.loads(text) == {"a": None, "b": [None, 1.0], "c": None, "d": {"e": 2.0}}
+
+
+GOLDEN = Path(__file__).parent / "golden_head_skill_report.json"
+NEW_METRIC_FIELDS = ("label_std", "pred_std", "pred_label_corr")
+
+
+def _normalized_report_text(tmp_path, **kwargs):
+    from scripts.cert.probe_dataset import dump_strict_json
+    evals, trains = _design(tmp_path, crashed={(2002, 290): 1})
+    r = report(evals, trains, n_boot=200, **kwargs)
+    for points in r["curves"].values():
+        for p in points:
+            for f in NEW_METRIC_FIELDS:
+                if p["metrics"] is not None:
+                    p["metrics"].pop(f, None)
+    out = tmp_path / "r.json"
+    dump_strict_json(r, out)
+    return out.read_text().replace(str(tmp_path), "<TMP>")
+
+
+def test_default_report_json_is_byte_identical_to_master(tmp_path):
+    assert _normalized_report_text(tmp_path) == GOLDEN.read_text()
+    assert head_skill.OFFSET == 1000
+
+
+def test_report_offset_override_flows_to_json_and_fail_message(tmp_path):
+    evals, trains = _design(tmp_path, train_offset=500, eval_offset=500)
+    r = report(evals, trains, n_boot=50, offset=500)
+    assert r["offset"] == 500
+    assert r["secondary"]["verdict"] in ("PASS", "FAIL")
+    assert head_skill.fail_message(500) == "offset 500 starves the head"
+    assert head_skill.fail_message(1000) == "offset 1000 starves the head"
+    final = _three(_final(_metrics()), _final(_metrics(dc=-0.1)), _final(_metrics(dc=-0.1)))
+    assert verdict12_secondary(final, offset=500)["message"] == "offset 500 starves the head"
+
+
+def test_report_rejects_train_offset_other_than_report_offset(tmp_path):
+    evals, trains = _design(tmp_path, train_offset=500)
+    with pytest.raises(ValueError, match="offset 500 != 1000"):
+        report(evals, trains, n_boot=50)
+    (tmp_path / "b").mkdir()
+    evals, trains = _design(tmp_path / "b", eval_offset=500)
+    with pytest.raises(ValueError, match="train seed 2000: offset 1000 != 500"):
+        report(evals, trains, n_boot=50, offset=500)
+
+
+def test_report_rejects_eval_offset_mismatch(tmp_path):
+    evals, trains = _design(tmp_path, eval_offset=500)
+    with pytest.raises(ValueError, match="eval offset 500 != 1000"):
+        report(evals, trains, n_boot=50)
+    with pytest.raises(ValueError, match="eval offset 500 != 1000"):
+        report(evals, [], n_boot=50, design=False)
+
+
+def test_report_missing_eval_offset_means_1000_only_for_report_offset_1000(tmp_path):
+    evals, trains = _design(tmp_path, train_offset=500)
+    with pytest.raises(ValueError, match="no offset"):
+        report(evals, trains, n_boot=50, offset=500)
+    with pytest.raises(ValueError, match="no offset"):
+        report(evals, [], n_boot=50, design=False, offset=500)
+
+
+def test_eval_uses_and_records_offset(tmp_path, monkeypatch):
+    models = _checkpoint(tmp_path, 2000, 50)
+    calls = []
+    monkeypatch.setattr(head_skill, "launch", _fake_launch(models, 50, calls))
+    out = evaluate(tmp_path / "e", BASE, seed=2000, model_dir=models, model_num=50,
+                   n_episodes=1, episode_time=None, offset=250)
+    assert calls[0][0]["GSP_LEARNING_FREQUENCY"] == 250 and out["offset"] == 250
+    out = evaluate(tmp_path / "e2", BASE, seed=2000, model_dir=models, model_num=50,
+                   n_episodes=1, episode_time=None)
+    assert calls[1][0]["GSP_LEARNING_FREQUENCY"] == 1000 and out["offset"] == 1000
+
+
+def test_train_uses_and_records_offset(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake_launch(out, config, episodes, seed, *rest):
+        seen["config"] = config
+        log = "GSP ENGAGED arm=GSP-N\n" + "".join(
+            f"GSP offset=250 head_updates_per_episode=3 attempts=4\nAgent 0 reward 1.0 "
+            f"epsilon:0.5 steps: {i}\n" for i in range(2))
+        return RunResult(None, None, log, None, tmp_path / "run")
+
+    monkeypatch.setattr(head_skill, "launch", fake_launch)
+    out = head_skill.train(tmp_path, BASE, seed=2000, episodes=2, episode_time=None, offset=250)
+    assert seen["config"]["GSP_LEARNING_FREQUENCY"] == 250 and out["offset"] == 250
+
+
+@pytest.mark.parametrize("cmd", ["train", "eval", "report"])
+@pytest.mark.parametrize("bad", ["0", "-5", "x"])
+def test_cli_rejects_offset_below_one(cmd, bad):
+    with pytest.raises(SystemExit):
+        main([cmd, "--offset", bad])
+
+
+def test_cli_offset_default_and_override(tmp_path, monkeypatch):
+    cfg = tmp_path / "c.yml"
+    cfg.write_text("EPISODE_TIME: 12\n")
+    got = []
+    monkeypatch.setattr(head_skill, "train", lambda *a, **k: got.append((a, k)) or {})
+    base = ["train", "--config", str(cfg), "--seed", "1", "--episodes", "1",
+            "--out", str(tmp_path / "o")]
+    main(base)
+    main(base + ["--offset", "7"])
+    assert got[0][1]["offset"] == 1000 and got[1][1]["offset"] == 7
+    seen = []
+    monkeypatch.setattr(head_skill, "report", lambda *a, **k: seen.append(k) or {})
+    main(["report", "--eval", "x", "--n-boot", "1000", "--design-check", "off", "--offset", "9",
+          "--out", str(tmp_path / "r.json")])
+    assert seen[0]["offset"] == 9
+
+
+def test_report_help_runs():
+    import sys
+    r = subprocess.run([sys.executable, "-m", "scripts.cert.head_skill", "report", "--help"],
+                       capture_output=True, text=True)
+    assert r.returncode == 0 and "--offset" in r.stdout
+
+
+def _metrics_of(pred, y, groups):
+    n = len(y)
+    data = {"pred": np.asarray(pred, float), "y": np.asarray(y, float),
+            "persist": np.asarray(y, float)[::-1].copy(), "groups": np.asarray(groups),
+            "y_steps": np.asarray(y, float), "robot_spread": np.zeros(n),
+            "episode_len": np.array([n, n]), "episode_time": n}
+    return head_skill_metrics(data, 10)
+
+
+def test_metrics_report_label_pred_std_and_correlation():
+    y = [0.1, 0.4, -0.2, 0.3, 0.0, 0.5, -0.1, 0.2]
+    pred = [0.2 * v + 0.05 for v in y]
+    m = _metrics_of(pred, y, [0, 0, 0, 0, 1, 1, 1, 1])
+    assert m["label_std"] == pytest.approx(np.std(y))
+    assert m["pred_std"] == pytest.approx(np.std(pred))
+    assert m["pred_label_corr"] == pytest.approx(1.0)
+    m = _metrics_of(pred[::-1], y, [0, 0, 0, 0, 1, 1, 1, 1])
+    assert m["pred_label_corr"] == pytest.approx(np.corrcoef(pred[::-1], y)[0, 1])
+
+
+@pytest.mark.parametrize("const", ["pred", "y"])
+def test_metrics_corr_is_none_when_a_std_is_zero(const):
+    y = [0.1, 0.4, -0.2, 0.3, 0.0, 0.5, -0.1, 0.2]
+    pred = list(y)
+    if const == "pred":
+        pred = [0.3] * 8
+    else:
+        y = [0.3] * 8
+    m = _metrics_of(pred, y, [0, 0, 0, 0, 1, 1, 1, 1])
+    assert m["pred_label_corr"] is None
+    assert m["pred_std"] == 0.0 if const == "pred" else m["label_std"] == 0.0
+    assert math.isfinite(m["pred_std"]) and math.isfinite(m["label_std"])
+
+
+def test_report_train_offset_checked_with_design_check_off(tmp_path):
+    evals, trains = _design(tmp_path, seeds=(2000,), points=(0,), n_episodes=2,
+                            train_offset=500)
+    with pytest.raises(ValueError, match="train seed 2000: offset 500 != 1000"):
+        report(evals, trains, n_boot=50, design=False)
+
+
+def test_cli_eval_passes_offset(tmp_path, monkeypatch):
+    cfg = tmp_path / "c.yml"
+    cfg.write_text("EPISODE_TIME: 12\n")
+    got = []
+    monkeypatch.setattr(head_skill, "evaluate", lambda *a, **k: got.append(k) or {})
+    base = ["eval", "--config", str(cfg), "--seed", "1", "--episodes", "1", "--model-dir", "m",
+            "--model-num", "50", "--out", str(tmp_path / "o")]
+    main(base)
+    main(base + ["--offset", "100"])
+    assert got[0]["offset"] == 1000 and got[1]["offset"] == 100
