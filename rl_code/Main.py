@@ -266,6 +266,7 @@ agent_nn_args = {
     'gsp_min_max_action':config['GSP_MIN_MAX_ACTION'],
     'gsp_sequence_length':config['GSP_SEQUENCE_LENGTH'],
     'prox_filter_angle_deg':config['PROX_FILTER_ANGLE_DEG'],
+    'env_obs_size': int(Utility.params['num_obs']),
 }
 
 
@@ -329,6 +330,16 @@ if _arm_slot is None:
     log.info("GSP DISENGAGED arm=%s actor_input_width=%d", _arm, num_obs)
 else:
     log.info("GSP ENGAGED arm=%s slot=[%d,%d)", _arm, *_arm_slot)
+if bool(config.get('GSP_INPUT_NEIGHBOR_FULL_OBS', False)):
+    _full_obs_width = int(Utility.params['num_obs']) * (1 + 2 * _arm_m._n_hop_neighbors)
+    if _arm_m.gsp_network_input != _full_obs_width:
+        raise RuntimeError(
+            f"GSP_INPUT_NEIGHBOR_FULL_OBS: head input width {_arm_m.gsp_network_input} "
+            f"!= expected {_full_obs_width}")
+    log.info("GSP_INPUT_NEIGHBOR_FULL_OBS ENGAGED head_input=own_env_obs+neighbor_env_obs%s "
+             "env_obs_width=%d head_input_width=%d",
+             {i: [int(n) for n in _arm_m.neighbors_dict[i]] for i in range(_arm_m.n_agents)},
+             int(Utility.params['num_obs']), _arm_m.gsp_network_input)
 
 # Send acknowledgment
 socket.send(b"ok")
@@ -478,6 +489,9 @@ _gsp_input_include_goal = bool(config.get('GSP_INPUT_INCLUDE_GOAL', False))
 _gsp_input_include_cyl_rel = bool(config.get('GSP_INPUT_INCLUDE_CYL_REL', False))
 _gsp_input_full_prox = bool(config.get('GSP_INPUT_FULL_PROX', False))
 _gsp_input_needs_env_obs = _gsp_input_include_goal or _gsp_input_include_cyl_rel or _gsp_input_full_prox
+_gsp_input_neighbor_full_obs = bool(config.get('GSP_INPUT_NEIGHBOR_FULL_OBS', False))
+_gsp_env_obs_now = None
+_gsp_env_obs_old = None
 
 # Wrap-safe one-step delta of the robot's WORLD-FRAME bearing around the cylinder.
 # Computed here from world positions (atan2(robot_y - cyl_y, robot_x - cyl_x)) and
@@ -1118,6 +1132,8 @@ try:
                         env_observations[i][7+filtered_indeces[j]] = 0.0
                     prox_value = np.sum(prox_values)
                     agent_prox_flags.append(prox_value/float(len(filtered_indeces)))
+            if _gsp_input_neighbor_full_obs:
+                _gsp_env_obs_now = [np.array(o, copy=True) for o in env_observations]
             if _trace is not None:
                 _trace_record_env(0, _trace_pre, obj_stats, agent_prox_flags, robot_stats, stats)
         
@@ -1534,6 +1550,7 @@ try:
                     old_cyl_ang = obj_stats[5]
 
                     old_agent_prox_flags = list(agent_prox_flags)
+                    _gsp_env_obs_old = _gsp_env_obs_now
                     neighbors_old_heading_gsp = old_heading_gsp.copy()
                     old_heading_gsp = _raw_heading_gsp.copy()
 
@@ -1557,6 +1574,8 @@ try:
                                 env_observations[i][7+filtered_indeces[j]] = 0.0
                             prox_value = np.sum(prox_values)              
                             agent_prox_flags.append(prox_value/float(len(filtered_indeces)))
+                    if _gsp_input_neighbor_full_obs:
+                        _gsp_env_obs_now = [np.array(o, copy=True) for o in env_observations]
                     if _trace is not None:
                         _trace_record_env(time_steps, _trace_pre, obj_stats, agent_prox_flags,
                                           robot_stats, stats)
@@ -1688,9 +1707,10 @@ try:
                             if model.gsp_neighbors:
                                 # Pass env_observations when input enrichment flags are active.
                                 _env_obs_arg = env_observations if _gsp_input_needs_env_obs else None
+                                _head_obs_now = _gsp_env_obs_now if _gsp_input_neighbor_full_obs else _env_obs_arg
                                 agent_gsp_states = model.make_gsp_states(
                                     agent_prox_flags, old_heading_gsp,
-                                    env_observations=_env_obs_arg,
+                                    env_observations=_head_obs_now,
                                     payload_state=_payload_state_arg,
                                     self_dynamics=_self_dynamics_arg,
                                     cyl_bearing_delta=_cyl_bearing_delta_arg,
@@ -1836,16 +1856,18 @@ try:
                             pass
                         elif model.gsp_neighbors:
                             _env_obs_arg = env_observations if _gsp_input_needs_env_obs else None
+                            _head_obs_now = _gsp_env_obs_now if _gsp_input_neighbor_full_obs else _env_obs_arg
+                            _head_obs_old = _gsp_env_obs_old if _gsp_input_neighbor_full_obs else _env_obs_arg
                             states = model.make_gsp_states(
                                 old_agent_prox_flags, neighbors_old_heading_gsp,
-                                env_observations=_env_obs_arg,
+                                env_observations=_head_obs_old,
                                 payload_state=_payload_state_arg,
                                 self_dynamics=_self_dynamics_arg,
                                 cyl_bearing_delta=_cyl_bearing_delta_arg,
                             )
                             new_states = model.make_gsp_states(
                                 agent_prox_flags, old_heading_gsp,
-                                env_observations=_env_obs_arg,
+                                env_observations=_head_obs_now,
                                 payload_state=_payload_state_arg,
                                 self_dynamics=_self_dynamics_arg,
                                 cyl_bearing_delta=_cyl_bearing_delta_arg,
