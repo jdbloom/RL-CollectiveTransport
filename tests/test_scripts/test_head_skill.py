@@ -30,7 +30,7 @@ def _label(old_deg, new_deg):
 
 
 def _write_episode(writer, theta, pred_of, test_mode=True, noise=0.0, used_of=None, steps=T,
-                   dup_env=None, dup_act=None):
+                   dup_env=None, dup_act=None, noise_of=None, act_of=None):
     for t in range(steps + 1):
         writer.record_env(t, theta[t], np.zeros(R), np.zeros((R, 24)), np.zeros(R),
                           np.zeros((R, 2)), (0.0, 0.0), np.zeros((R, 3)))
@@ -41,9 +41,12 @@ def _write_episode(writer, theta, pred_of, test_mode=True, noise=0.0, used_of=No
         for i in range(R):
             pred = np.array([np.nan]) if s == 1 else np.array([pred_of(s, i)])
             used = pred if used_of is None else np.array([used_of(s, i)])
+            n = noise if noise_of is None or s == 1 else noise_of(s, i)
+            acts = {} if act_of is None else dict(zip(("actor_action", "actor_greedy"),
+                                                      act_of(s, i)))
             for _ in range(2 if (s, i) == dup_act else 1):
                 writer.record_act(s, i, 1, np.zeros(32), pred, SLOT, test_mode,
-                                  np.array([0.0 if s == 1 else noise]), used, "none")
+                                  np.array([0.0 if s == 1 else n]), used, "none", **acts)
     writer.close()
 
 
@@ -373,7 +376,7 @@ def _digests(models, model_num):
     return full, head
 
 
-def _fake_launch(digest_models, model_num, calls):
+def _fake_launch(digest_models, model_num, calls, log_text=""):
     full, head = _digests(digest_models, model_num)
 
     def fake(out, config, episodes, seed, test, mnum, model_dir, *rest):
@@ -385,7 +388,7 @@ def _fake_launch(digest_models, model_num, calls):
         trace = dict(np.load(run_dir / "trace" / "trace_ep0.npz"))
         trace["weights_digest"] = np.array([full])
         trace["gsp_head_digest"] = np.array([head] * 3)
-        return RunResult(trace, run_dir / "x.h5", "", model_dir, run_dir)
+        return RunResult(trace, run_dir / "x.h5", log_text, model_dir, run_dir)
     return fake
 
 
@@ -777,3 +780,183 @@ def test_cli_eval_passes_offset(tmp_path, monkeypatch):
     main(base)
     main(base + ["--offset", "100"])
     assert got[0]["offset"] == 1000 and got[1]["offset"] == 100
+
+
+def _alternating(scale):
+    return lambda s, i: scale * (-1) ** (s + i)
+
+
+def _explore_once(s, i):
+    return (3, 4) if (s, i) == (5, 2) else (4, 4)
+
+
+def _write_act_as_train(writer, theta, noise_of=_alternating(0.1), used_shift=0.0,
+                        act_of=_explore_once):
+    _write_episode(writer, theta, _exact(theta), noise_of=noise_of, act_of=act_of,
+                   used_of=lambda s, i: _exact(theta)(s, i) + noise_of(s, i) + used_shift)
+
+
+def test_act_as_train_trace_scores_the_clean_prediction(tmp_path):
+    th = _thetas(0)
+    for k in range(2):
+        _write_act_as_train(TraceWriter(str(tmp_path / f"t{k}"), T), th)
+    dirs = [tmp_path / "t0", tmp_path / "t1"]
+    d = head_dataset(dirs, T, act_as_train=True)
+    assert np.array_equal(d["pred"], d["y"])
+    with pytest.raises(ValueError, match="nonzero prediction noise"):
+        head_dataset(dirs, T)
+
+
+@pytest.mark.parametrize("kwargs,match", [
+    ({"noise_of": lambda s, i: 0.0}, "no prediction noise"),
+    ({"used_shift": 0.01}, "clean head output \\+ noise"),
+    ({"act_of": lambda s, i: (4, 4)}, "actor never explored"),
+    ({"noise_of": _alternating(0.2)}, "noise std"),
+    ({"noise_of": _alternating(0.05)}, "noise std"),
+])
+def test_act_as_train_trace_fails_loud(tmp_path, kwargs, match):
+    _write_act_as_train(TraceWriter(str(tmp_path / "t"), T), _thetas(0), **kwargs)
+    with pytest.raises(ValueError, match=match):
+        head_dataset([tmp_path / "t"], T, act_as_train=True)
+
+
+ENGAGED = ("TEST_ACT_AS_TRAIN ENGAGED actor=DDQN epsilon=0.01 (EPS_MIN floor) "
+           "gsp_noise_std=0.1 gsp_clamp=1.0\n")
+
+
+def _train_h5(models, model_num, eps):
+    import h5py
+    run = models.parent
+    with h5py.File(run / f"{run.name}.h5", "w") as f:
+        f.create_group(f"episode_{model_num:04d}").create_dataset(
+            "epsilon", data=np.array([0.5, eps], dtype=np.float32))
+
+
+def test_eval_act_as_train_sets_key_and_records_it(tmp_path, monkeypatch):
+    models = _checkpoint(tmp_path, 2000, 50)
+    _train_h5(models, 50, 0.01)
+    calls = []
+    monkeypatch.setattr(head_skill, "launch", _fake_launch(models, 50, calls, ENGAGED))
+    out = evaluate(tmp_path / "e", BASE, seed=2000, model_dir=models, model_num=50,
+                   n_episodes=1, episode_time=None, act_as_train=True)
+    assert calls[0][0]["TEST_ACT_AS_TRAIN"] is True and out["act_as_train"] is True
+    out = evaluate(tmp_path / "e2", BASE, seed=2000, model_dir=models, model_num=50,
+                   n_episodes=1, episode_time=None)
+    assert "TEST_ACT_AS_TRAIN" not in calls[1][0] and "act_as_train" not in out
+
+
+def test_eval_first_episode_index_offsets_seeds(tmp_path, monkeypatch):
+    models = _checkpoint(tmp_path, 2000, 50)
+    calls = []
+    monkeypatch.setattr(head_skill, "launch", _fake_launch(models, 50, calls))
+    out = evaluate(tmp_path / "e", BASE, seed=2000, model_dir=models, model_num=50,
+                   n_episodes=2, episode_time=None, first_episode_index=5)
+    assert [c[1] for c in calls] == [eval_seed(2000, 5), eval_seed(2000, 6)]
+    assert out["eval_seeds"] == [2000105, 2000106] and out["n_episodes"] == 2
+    assert out["first_episode_index"] == 5
+    out = evaluate(tmp_path / "e2", BASE, seed=2000, model_dir=models, model_num=50,
+                   n_episodes=1, episode_time=None)
+    assert "first_episode_index" not in out
+
+
+@pytest.mark.parametrize("log_text,match", [
+    ("", "no 'TEST_ACT_AS_TRAIN ENGAGED"),
+    (ENGAGED.replace("epsilon=0.01", "epsilon=0.02"), "epsilon 0.02 != 0.01"),
+    (ENGAGED.replace("epsilon=0.01", "epsilon=1.0"), "epsilon 1.0 != 0.01"),
+])
+def test_eval_act_as_train_requires_engaged_epsilon(tmp_path, monkeypatch, log_text, match):
+    models = _checkpoint(tmp_path, 2000, 50)
+    _train_h5(models, 50, 0.01)
+    monkeypatch.setattr(head_skill, "launch", _fake_launch(models, 50, [], log_text))
+    with pytest.raises(RuntimeError, match=match):
+        evaluate(tmp_path / "e", BASE, seed=2000, model_dir=models, model_num=50,
+                 n_episodes=3, episode_time=None, act_as_train=True)
+
+
+def test_eval_act_as_train_missing_or_unfloored_h5_aborts_before_launch(tmp_path, monkeypatch):
+    models = _checkpoint(tmp_path, 2000, 50)
+    calls = []
+    monkeypatch.setattr(head_skill, "launch", _fake_launch(models, 50, calls, ENGAGED))
+    with pytest.raises(FileNotFoundError, match="training h5"):
+        evaluate(tmp_path / "e", BASE, seed=2000, model_dir=models, model_num=50,
+                 n_episodes=3, episode_time=None, act_as_train=True)
+    _train_h5(models, 50, 0.2)
+    with pytest.raises(ValueError, match="not the floor"):
+        evaluate(tmp_path / "e", BASE, seed=2000, model_dir=models, model_num=50,
+                 n_episodes=3, episode_time=None, act_as_train=True)
+    assert calls == []
+
+
+def test_eval_act_as_train_engagement_failure_in_main_aborts_once(tmp_path, monkeypatch):
+    models = _checkpoint(tmp_path, 2000, 50)
+    _train_h5(models, 50, 0.01)
+    calls = []
+
+    def failing(*args):
+        calls.append(args)
+        raise RuntimeError("Main.py exited 1:\nValueError: TEST_ACT_AS_TRAIN does not support X")
+    monkeypatch.setattr(head_skill, "launch", failing)
+    with pytest.raises(RuntimeError, match="does not support X"):
+        evaluate(tmp_path / "e", BASE, seed=2000, model_dir=models, model_num=50,
+                 n_episodes=3, episode_time=None, act_as_train=True)
+    assert len(calls) == 1
+
+
+def test_report_rejects_shared_eval_seeds_for_one_point(tmp_path):
+    evals, _ = _design(tmp_path, seeds=(2000,), points=(0,), n_episodes=2)
+    extra = tmp_path / "eval_extra"
+    extra.mkdir()
+    s = json.loads((evals[0] / "eval.json").read_text())
+    for t in s["trace_dirs"]:
+        (extra / t).symlink_to(evals[0] / t)
+    (extra / "eval.json").write_text(json.dumps({**s, "eval_seeds": [2000101, 2000102]}))
+    s["eval_seeds"] = [2000100, 2000101]
+    (evals[0] / "eval.json").write_text(json.dumps(s))
+    with pytest.raises(ValueError):
+        report(evals + [extra], [], n_boot=50, design=False)
+
+
+def test_cli_eval_act_as_train_and_first_episode_index(tmp_path, monkeypatch):
+    cfg = tmp_path / "c.yml"
+    cfg.write_text("EPISODE_TIME: 12\n")
+    got = []
+    monkeypatch.setattr(head_skill, "evaluate", lambda *a, **k: got.append(k) or {})
+    base = ["eval", "--config", str(cfg), "--seed", "1", "--episodes", "1", "--model-dir", "m",
+            "--model-num", "50", "--out", str(tmp_path / "o")]
+    main(base)
+    main(base + ["--act-as-train", "--first-episode-index", "7"])
+    assert got[0]["act_as_train"] is False and got[0]["first_episode_index"] == 0
+    assert got[1]["act_as_train"] is True and got[1]["first_episode_index"] == 7
+
+
+@pytest.mark.parametrize("bad", ["-1", "x"])
+def test_cli_rejects_bad_first_episode_index(bad):
+    with pytest.raises(SystemExit):
+        main(["eval", "--first-episode-index", bad])
+
+
+def _mark_act_as_train(evals, which):
+    for d in which:
+        s = json.loads((evals[d] / "eval.json").read_text())
+        s["act_as_train"] = True
+        (evals[d] / "eval.json").write_text(json.dumps(s))
+
+
+def test_report_rejects_mixed_act_as_train(tmp_path):
+    evals, trains = _design(tmp_path)
+    _mark_act_as_train(evals, [0])
+    with pytest.raises(ValueError, match="mix act_as_train"):
+        report(evals, trains, n_boot=50)
+
+
+def test_report_records_act_as_train(tmp_path):
+    evals, _ = _design(tmp_path, seeds=(2000,), points=(0,), n_episodes=2)
+    assert "act_as_train" not in report(evals, [], n_boot=50, design=False)
+    _mark_act_as_train(evals, [0])
+    with pytest.raises(ValueError, match="no prediction noise"):
+        report(evals, [], n_boot=50, design=False)
+    for k in range(2):
+        _write_act_as_train(TraceWriter(str(evals[0] / f"t{k}"), T), _thetas(k))
+    r = report(evals, [], n_boot=50, design=False)
+    assert r["act_as_train"] is True
+    assert r["curves"]["2000"][0]["metrics"]["r2_head"] == pytest.approx(1.0)

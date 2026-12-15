@@ -18,6 +18,8 @@ from src.instrument_trace import TraceWriter, CallCounter, checkpoint_digest, st
 from src.determinism import apply_determinism_settings
 from src.gsp_offset import EpisodeOffsetMeter, gsp_learning_offset
 from src.gsp_bans import reject_banned_gsp_config
+from src.act_as_train import (act_as_train_enabled, acting_test_flag, reject_unhandled,
+                              train_end_epsilon, train_h5_path)
 
 #from python_code.comms_viz import viz
 
@@ -101,6 +103,8 @@ if config['GSP']:
 port = str(config['PORT'])
 test_mode = args.test
 train_mode = not test_mode
+_act_as_train = act_as_train_enabled(config, args.test)
+act_test_mode = acting_test_flag(test_mode, _act_as_train)
 #
 # Initialize zmq
 #
@@ -326,6 +330,17 @@ _arm_m = models[0] if args.independent_learning else model
 _arm, _arm_slot = actor_input_layout(
     config, num_obs, getattr(_arm_m, 'gsp_network_output', None),
     getattr(_arm_m, 'gsp_actor_latent_primary', False))
+if _act_as_train:
+    reject_unhandled(config, _arm_m, args.independent_learning)
+    _act_h5 = train_h5_path(model_file_path)
+    log.warning("TEST_ACT_AS_TRAIN: checkpoint carries no epsilon; using the training run's "
+                "end-of-episode value for MODEL_NUM=%s from %s", config['MODEL_NUM'], _act_h5)
+    model.epsilon = train_end_epsilon(_act_h5, config['MODEL_NUM'], model.eps_min)
+    _act_gsp_noise = None if not config['GSP'] else (
+        0.0 if model._gsp_prediction_deterministic else model.noise)
+    log.info("TEST_ACT_AS_TRAIN ENGAGED actor=%s epsilon=%r (EPS_MIN floor) "
+             "gsp_noise_std=%r gsp_clamp=%r", model.networks['learning_scheme'],
+             model.epsilon, _act_gsp_noise, model.min_max_action)
 if _arm_slot is None:
     log.info("GSP DISENGAGED arm=%s actor_input_width=%d", _arm, num_obs)
 else:
@@ -1285,7 +1300,7 @@ try:
                         for i in range(Utility.params['num_robots']):
                             action, action_num = model.choose_agent_action_diagonal(
                                 _actor_env_obs[i], _actcond_preds[i],
-                                failures[i], test_mode)
+                                failures[i], act_test_mode)
                             actions_to_take.append(action)
                             actions.append(action_num)
                             if not model.failed:
@@ -1319,14 +1334,14 @@ try:
                             _actcond_pending_store = []
                     elif _batched_actor_forward and not any(bool(np.any(f)) for f in failures):
                         actions_to_take, actions = model.choose_agent_actions_batch(
-                            agent_states, test_mode)
+                            agent_states, act_test_mode)
                     else:
                         for i in range(Utility.params['num_robots']):
                             # Choose an action
                             if args.independent_learning:
-                                action, action_num = models[i].choose_agent_action(agent_states[i], failures[i], test_mode)
+                                action, action_num = models[i].choose_agent_action(agent_states[i], failures[i], act_test_mode)
                             else:
-                                action, action_num = model.choose_agent_action(agent_states[i], failures[i], test_mode)
+                                action, action_num = model.choose_agent_action(agent_states[i], failures[i], act_test_mode)
                             actions_to_take.append(action)
                             actions.append(action_num)
 
@@ -1701,7 +1716,7 @@ try:
                         # GSP Predict
                         if args.independent_learning:
                             for i in range(Utility.params['num_robots']):
-                                next_object_heading[i] = models[i].choose_agent_gsp(agent_prox_flags, test_mode)
+                                next_object_heading[i] = models[i].choose_agent_gsp(agent_prox_flags, act_test_mode)
                                 next_heading_gsp[i] = next_object_heading[i]
                         else:
                             if model.gsp_neighbors:
@@ -1764,7 +1779,7 @@ try:
                                         _actcond_preds)
                                     ctde_gsp = None  # no single shared prediction on the diagonal path
                                 else:
-                                    ctde_gsp = model.choose_agent_gsp(agent_gsp_states, test_mode)
+                                    ctde_gsp = model.choose_agent_gsp(agent_gsp_states, act_test_mode)
                                 _gsp_head_args = agent_gsp_states
                                 gsp_obs_per_robot = agent_gsp_states
                                 # GSP-N head takes (GSP_INPUT_SIZE,) per robot; agent_gsp_states
@@ -1774,7 +1789,7 @@ try:
                                 # GSP-B: per-agent self-centric view with full-broadcast
                                 # [self_prox, self_prev_gsp, other_i_prox, other_i_prev_gsp, ...]
                                 agent_gsp_states = model.make_gsp_states_broadcast(agent_prox_flags, old_heading_gsp)
-                                ctde_gsp = model.choose_agent_gsp(agent_gsp_states, test_mode)
+                                ctde_gsp = model.choose_agent_gsp(agent_gsp_states, act_test_mode)
                                 _gsp_head_args = agent_gsp_states
                                 gsp_obs_per_robot = agent_gsp_states
                                 diag_gsp_head_input = agent_gsp_states
@@ -1785,7 +1800,7 @@ try:
                                 # reconstruct per-robot labels at t+K horizon. Previously this
                                 # branch left gsp_obs_per_robot=None, blocking the recomputed
                                 # per-robot corr metric for plain GSP cells (BLOCKED B-004).
-                                ctde_gsp = model.choose_agent_gsp(agent_prox_flags, test_mode)
+                                ctde_gsp = model.choose_agent_gsp(agent_prox_flags, act_test_mode)
                                 _gsp_head_args = agent_prox_flags
                                 gsp_obs_per_robot = np.asarray(agent_prox_flags, dtype=np.float32).reshape(-1, 1)
                                 # The actual head input is one shared (GSP_INPUT_SIZE,) vector —
