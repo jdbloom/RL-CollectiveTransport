@@ -60,8 +60,11 @@ def eval_seed(train_seed: int, k: int) -> int:
     return train_seed * EVAL_SEED_STRIDE + EVAL_SEED_BASE + k
 
 
-def _config(base: dict, episode_time: int | None, trace: bool, offset: int) -> dict:
+def _config(base: dict, episode_time: int | None, trace: bool, offset: int,
+            act_as_train: bool = False) -> dict:
     config = {**base, "GSP_LEARNING_FREQUENCY": offset, "INSTRUMENT_TRACE": trace}
+    if act_as_train:
+        config["TEST_ACT_AS_TRAIN"] = True
     if episode_time is not None:
         config["EPISODE_TIME"] = episode_time
     arm, _ = actor_input_layout(config, OBS_DIM, 1)
@@ -87,7 +90,7 @@ def _episode_files(trace_dir: Path):
     return files
 
 
-def _check_eval(tr: dict, name: str):
+def _check_eval(tr: dict, name: str, act_as_train: bool = False):
     if not tr["test_mode"].all():
         raise ValueError(f"{name}: act rows not in test mode")
     if set(tr["ablation_mode"].tolist()) != {"none"}:
@@ -98,6 +101,13 @@ def _check_eval(tr: dict, name: str):
     if tr["gsp_pred"].ndim != 2 or tr["gsp_pred"].shape[1] != 1:
         raise ValueError(f"{name}: gsp_pred shape {tr['gsp_pred'].shape}, expected (n, 1)")
     seen = np.isfinite(tr["gsp_pred"][:, 0])
+    if act_as_train:
+        if not (tr["pred_noise"][seen] != 0).any():
+            raise ValueError(f"{name}: act-as-train eval has no prediction noise")
+        if not np.allclose(tr["gsp_used"][seen], tr["gsp_pred"][seen] + tr["pred_noise"][seen],
+                           rtol=0.0, atol=1e-9):
+            raise ValueError(f"{name}: consumed prediction != clean head output + noise")
+        return
     if (tr["pred_noise"][seen] != 0).any():
         raise ValueError(f"{name}: nonzero prediction noise in eval")
     if not np.array_equal(tr["gsp_used"][seen], tr["gsp_pred"][seen]):
@@ -111,8 +121,8 @@ def _unique_map(keys, values, what: str, name: str) -> dict:
     return out
 
 
-def _episode_rows(tr: dict, name: str, episode_time: int):
-    _check_eval(tr, name)
+def _episode_rows(tr: dict, name: str, episode_time: int, act_as_train: bool = False):
+    _check_eval(tr, name, act_as_train)
     if tr["env_step"].size == 0:
         raise ValueError(f"{name}: no env rows")
     theta = _unique_map(tr["env_step"].tolist(), tr["obj_heading"].tolist(), "env_step", name)
@@ -147,14 +157,15 @@ def _episode_rows(tr: dict, name: str, episode_time: int):
     return rows, y_steps, spread, last
 
 
-def head_dataset(trace_dirs, episode_time: int) -> dict:
+def head_dataset(trace_dirs, episode_time: int, act_as_train: bool = False) -> dict:
     """Act row s carries P_{s-1}, which predicts y_{s-1} = label(theta_{s-1} -> theta_s).
     Persistence is y_{s-2}; act step 1 (no prediction, no persistence) is dropped."""
     pred, y, persist, groups, y_steps, spread, lengths = [], [], [], [], [], [], []
     episode = 0
     for trace_dir in trace_dirs:
         for f in _episode_files(trace_dir):
-            rows, ys, sp, last = _episode_rows(dict(np.load(f)), str(f), episode_time)
+            rows, ys, sp, last = _episode_rows(dict(np.load(f)), str(f), episode_time,
+                                               act_as_train)
             for p, label, q in rows:
                 pred.append(p)
                 y.append(label)
@@ -349,14 +360,15 @@ def _check_provenance(run, full: str, head: str):
 
 
 def evaluate(out: Path, base: dict, seed: int, model_dir: Path, model_num: int,
-             n_episodes: int, episode_time: int | None, offset: int = OFFSET) -> dict:
-    config = _config(base, episode_time, True, offset)
+             n_episodes: int, episode_time: int | None, offset: int = OFFSET,
+             act_as_train: bool = False, first_episode_index: int = 0) -> dict:
+    config = _config(base, episode_time, True, offset, act_as_train)
     train_seed = _train_seed(model_dir)
     if train_seed != seed:
         raise ValueError(f"{model_dir}: train seed {train_seed} != --seed {seed}")
     full, head = checkpoint_digests(model_dir, model_num)
     trace_dirs, eval_seeds, errors, seconds = [], [], [], []
-    for k in range(n_episodes):
+    for k in range(first_episode_index, first_episode_index + n_episodes):
         start = time.monotonic()
         try:
             run = launch(out, config, 1, eval_seed(seed, k), True, model_num, model_dir,
@@ -378,7 +390,8 @@ def evaluate(out: Path, base: dict, seed: int, model_dir: Path, model_num: int,
             "episode_time": int(config["EPISODE_TIME"]), "offset": offset,
             "n_episodes": n_episodes,
             "n_crashed": len(errors), "errors": errors, "trace_dirs": trace_dirs,
-            "eval_seeds": eval_seeds, "seconds_per_episode": seconds}
+            "eval_seeds": eval_seeds, "seconds_per_episode": seconds,
+            **({"act_as_train": True} if act_as_train else {})}
 
 
 def _check_design(summaries, trains):
@@ -444,6 +457,10 @@ def report(eval_dirs, train_dirs, n_boot: int, design: bool = True,
     for t in trains:
         if t["offset"] != offset:
             raise ValueError(f"train seed {t['seed']}: offset {t['offset']} != {offset}")
+    act_values = {bool(s.get("act_as_train", False)) for _, s in summaries}
+    if len(act_values) != 1:
+        raise ValueError("eval summaries mix act_as_train values")
+    act_as_train = act_values.pop()
     if design:
         _check_design(summaries, trains)
     episode_time = int(summaries[0][1]["episode_time"])
@@ -451,7 +468,7 @@ def report(eval_dirs, train_dirs, n_boot: int, design: bool = True,
     for d, s in sorted(summaries, key=lambda x: (x[1]["seed"], x[1]["model_num"])):
         metrics = None
         if s["n_crashed"] == 0:
-            data = head_dataset([d / t for t in s["trace_dirs"]], episode_time)
+            data = head_dataset([d / t for t in s["trace_dirs"]], episode_time, act_as_train)
             metrics = head_skill_metrics(data, n_boot)
         curves.setdefault(str(s["seed"]), []).append({
             "model_num": s["model_num"], "n_crashed": s["n_crashed"],
@@ -464,6 +481,7 @@ def report(eval_dirs, train_dirs, n_boot: int, design: bool = True,
         final[seed] = at[0] if at else {"metrics": None, "n_crashed": 0, "n_episodes": 0}
     return {"design": PRE_REGISTERED if design else NOT_PRE_REGISTERED,
             "arm": ARM, "offset": offset, "final_point": FINAL_POINT,
+            **({"act_as_train": True} if act_as_train else {}),
             **{f: summaries[0][1][f] for f in POOL_META},
             "curves": curves,
             "primary": verdict12(final, design),
@@ -482,6 +500,13 @@ def _offset(text: str) -> int:
     return value
 
 
+def _first_index(text: str) -> int:
+    value = int(text)
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"first episode index must be >= 0, got {value}")
+    return value
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -495,6 +520,8 @@ def main(argv=None):
         s.add_argument("--offset", type=_offset, default=OFFSET)
     sub.choices["eval"].add_argument("--model-dir", required=True)
     sub.choices["eval"].add_argument("--model-num", type=int, required=True)
+    sub.choices["eval"].add_argument("--act-as-train", action="store_true")
+    sub.choices["eval"].add_argument("--first-episode-index", type=_first_index, default=0)
     rp = sub.add_parser("report")
     rp.add_argument("--eval", nargs="+", required=True)
     rp.add_argument("--train", nargs="*", default=[])
@@ -522,7 +549,8 @@ def main(argv=None):
         result = train(out, base, a.seed, a.episodes, a.episode_time, offset=a.offset)
     else:
         result = evaluate(out, base, a.seed, Path(a.model_dir), a.model_num, a.episodes,
-                          a.episode_time, offset=a.offset)
+                          a.episode_time, offset=a.offset, act_as_train=a.act_as_train,
+                          first_episode_index=a.first_episode_index)
     result["config"] = str(a.config)
     dump_strict_json(result, out / f"{a.cmd}.json")
 
