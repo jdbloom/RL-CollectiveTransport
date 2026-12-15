@@ -35,7 +35,17 @@ class Agent(Actor):
             broadcast: bool = False,
             prox_filter_angle_deg: float = 45.0,
             n_hop_neighbors: int = 1,
+            env_obs_size: int = None,
     ):
+        _neighbor_full_obs = config.get('GSP_INPUT_NEIGHBOR_FULL_OBS')
+        if _neighbor_full_obs is None:
+            _neighbor_full_obs = False
+        if not isinstance(_neighbor_full_obs, bool):
+            raise ValueError(
+                f"GSP_INPUT_NEIGHBOR_FULL_OBS must be a bool, got {_neighbor_full_obs!r}")
+        if _neighbor_full_obs:
+            _validate_neighbor_full_obs(config, gsp, neighbors, broadcast, recurrent,
+                                        attention, env_obs_size, n_hop_neighbors)
         if neighbors and broadcast:
             raise ValueError(
                 "GSP variants neighbors=True and broadcast=True are mutually exclusive — "
@@ -210,6 +220,8 @@ class Agent(Actor):
             gsp_input_size = gsp_input_size + _extra_per_slot + _prox_delta + _self_slot_extra
         # Temporal stacking multiplies the total (base + all additive enrichments).
         gsp_input_size = gsp_input_size * _temporal_stack_k
+        if _neighbor_full_obs:
+            gsp_input_size = int(env_obs_size) * (1 + 2 * n_hop_neighbors)
 
         output_size = n_actions
         if network in ['DQN', 'DDQN']:
@@ -229,6 +241,8 @@ class Agent(Actor):
         self._gsp_input_include_payload_state = _include_payload_state
         self._gsp_input_include_self_dynamics = _include_self_dynamics
         self._gsp_input_temporal_stack_k = _temporal_stack_k
+        self._gsp_input_neighbor_full_obs = _neighbor_full_obs
+        self._env_obs_size = env_obs_size
         # Deterministic (greedy) GSP prediction. The GSP head is a SUPERVISED
         # regressor (MSE against a true environment label), so adding DDPG
         # exploration noise to its rollout prediction is a category error:
@@ -773,6 +787,8 @@ class Agent(Actor):
                 GSP_INPUT_INCLUDE_CYL_BEARING_DELTA is True; when None the delta dim
                 is written as 0.0.
         """
+        if getattr(self, '_gsp_input_neighbor_full_obs', False):
+            return self._make_gsp_states_neighbor_full_obs(env_observations)
         include_goal = getattr(self, '_gsp_input_include_goal', False)
         include_cyl_rel = getattr(self, '_gsp_input_include_cyl_rel', False)
         include_cyl_bearing_delta = getattr(self, '_gsp_input_include_cyl_bearing_delta', False)
@@ -917,6 +933,26 @@ class Agent(Actor):
             return states, prox_flags
         return states
     
+    def _make_gsp_states_neighbor_full_obs(self, env_observations):
+        if env_observations is None:
+            raise ValueError(
+                "GSP_INPUT_NEIGHBOR_FULL_OBS=True requires env_observations in make_gsp_states")
+        obs = [np.asarray(o, dtype=np.float64).ravel() for o in env_observations]
+        widths = {o.size for o in obs}
+        if len(obs) != self._n_agents or widths != {self._env_obs_size}:
+            raise ValueError(
+                f"GSP_INPUT_NEIGHBOR_FULL_OBS=True expects {self._n_agents} env observations "
+                f"of width {self._env_obs_size}; got {len(obs)} of widths {sorted(widths)}")
+        states = []
+        for agent in range(self._n_agents):
+            agent_state = np.concatenate(
+                [obs[agent]] + [obs[n] for n in self.neighbors_dict[agent]])
+            if self._gsp_eval_ablate_neighbors:
+                agent_state[self._env_obs_size:] = 0.0
+            self.gsp_observation[agent].append(agent_state)
+            states.append(agent_state)
+        return states
+
     def filter_prox_values(self, prox_values, angle_to_cyl):
         if angle_to_cyl > 0:
             if angle_to_cyl > 180-self._prox_filter_angle_deg:
@@ -1153,6 +1189,33 @@ class Agent(Actor):
             a = np.array(a[1][0:2])
         return super().store_agent_transition(s, a, r, s_, d, gsp_obs=gsp_obs, gsp_label=gsp_label, phi=phi)
     
+
+_NEIGHBOR_FULL_OBS_EXCLUSIVE_KEYS = (
+    'GSP_INPUT_INCLUDE_GOAL', 'GSP_INPUT_INCLUDE_CYL_REL',
+    'GSP_INPUT_INCLUDE_CYL_BEARING_DELTA', 'GSP_INPUT_FULL_PROX',
+    'GSP_INPUT_INCLUDE_PAYLOAD_STATE', 'GSP_INPUT_INCLUDE_SELF_DYNAMICS',
+    'GSP_JEPA_ENABLED', 'GSP_ACTION_CONDITIONED', 'INDEPENDENT_LEARNING', 'GSP_E2E_ENABLED',
+)
+
+
+def _validate_neighbor_full_obs(config, gsp, neighbors, broadcast, recurrent, attention,
+                                env_obs_size, n_hop_neighbors):
+    required = {'GSP': gsp, 'NEIGHBORS': neighbors}
+    forbidden = {'BROADCAST': broadcast, 'RECURRENT': recurrent, 'ATTENTION': attention}
+    forbidden.update({k: config.get(k, False) for k in _NEIGHBOR_FULL_OBS_EXCLUSIVE_KEYS})
+    bad = [f"{k}={v!r}" for k, v in required.items() if not v]
+    bad += [f"{k}={v!r}" for k, v in forbidden.items() if v]
+    stack_k = int(config.get('GSP_INPUT_TEMPORAL_STACK_K', 1))
+    if stack_k > 1:
+        bad.append(f"GSP_INPUT_TEMPORAL_STACK_K={stack_k}")
+    if env_obs_size is None:
+        bad.append("env_obs_size=None")
+    if n_hop_neighbors != 1:
+        bad.append(f"n_hop_neighbors={n_hop_neighbors!r} (only 1 is supported)")
+    if bad:
+        raise ValueError(
+            "GSP_INPUT_NEIGHBOR_FULL_OBS=True is incompatible with " + ", ".join(bad))
+
 
 def validate_action_conditioned(config, model):
     """GSP_ACTION_CONDITIONED startup guards + ENGAGED lines (Arm C plan 2e).
