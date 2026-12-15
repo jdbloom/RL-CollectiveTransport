@@ -27,14 +27,14 @@ def _config(**overrides):
 
 
 def _agent(config=None, *, gsp=True, recurrent=False, attention=False, neighbors=True,
-           broadcast=False, env_obs_size=OBS, n_agents=4):
+           broadcast=False, env_obs_size=OBS, n_agents=4, n_hop_neighbors=1):
     return Agent(
         config=_config() if config is None else config,
         network='DDQN', n_agents=n_agents, n_obs=OBS, n_actions=2, options_per_action=3,
         id=0, min_max_action=0.1, meta_param_size=1, gsp=gsp, recurrent=recurrent,
         attention=attention, neighbors=neighbors, broadcast=broadcast, gsp_input_size=6,
         gsp_output_size=1, gsp_min_max_action=1.0, gsp_look_back=2, gsp_sequence_length=5,
-        n_hop_neighbors=1, env_obs_size=env_obs_size,
+        n_hop_neighbors=n_hop_neighbors, env_obs_size=env_obs_size,
     )
 
 
@@ -131,6 +131,9 @@ def test_neighbor_ablation_zeroes_exactly_the_neighbor_block():
     ({}, {"attention": True}, "ATTENTION"),
     ({"GSP_ACTION_CONDITIONED": True}, {}, "GSP_ACTION_CONDITIONED"),
     ({"INDEPENDENT_LEARNING": True}, {}, "INDEPENDENT_LEARNING"),
+    ({"GSP_E2E_ENABLED": True}, {}, "GSP_E2E_ENABLED"),
+    ({}, {"n_hop_neighbors": 2}, "n_hop_neighbors"),
+    ({}, {"n_hop_neighbors": 0}, "n_hop_neighbors"),
 ])
 def test_incompatible_combination_raises(overrides, kwargs, other):
     with pytest.raises(ValueError) as exc:
@@ -195,3 +198,17 @@ def test_cert_full_obs_config_builds_a_93_wide_head_that_predicts():
     for i in range(4):
         agent.store_gsp_transition(states[i], 0.5, 0, states[i], 0)
     assert agent.gsp_networks['replay'].mem_ctr == 4
+
+
+@pytest.mark.parametrize("value", ["false", "True", 1, 0, 1.0, [True]])
+def test_non_bool_key_value_raises(value):
+    with pytest.raises(ValueError, match=KEY):
+        _agent(_config(**{KEY: value}))
+
+
+@pytest.mark.parametrize("config", [_config(**{KEY: None}),
+                                    {k: v for k, v in _config().items() if k != KEY}])
+def test_none_or_absent_key_is_off(config):
+    agent = _agent(config, attention=True, env_obs_size=None)
+    assert agent._gsp_input_neighbor_full_obs is False
+    assert agent.gsp_network_input == 6

@@ -37,10 +37,15 @@ class Agent(Actor):
             n_hop_neighbors: int = 1,
             env_obs_size: int = None,
     ):
-        _neighbor_full_obs = bool(config.get('GSP_INPUT_NEIGHBOR_FULL_OBS', False))
+        _neighbor_full_obs = config.get('GSP_INPUT_NEIGHBOR_FULL_OBS')
+        if _neighbor_full_obs is None:
+            _neighbor_full_obs = False
+        if not isinstance(_neighbor_full_obs, bool):
+            raise ValueError(
+                f"GSP_INPUT_NEIGHBOR_FULL_OBS must be a bool, got {_neighbor_full_obs!r}")
         if _neighbor_full_obs:
             _validate_neighbor_full_obs(config, gsp, neighbors, broadcast, recurrent,
-                                        attention, env_obs_size)
+                                        attention, env_obs_size, n_hop_neighbors)
         if neighbors and broadcast:
             raise ValueError(
                 "GSP variants neighbors=True and broadcast=True are mutually exclusive — "
@@ -1189,12 +1194,12 @@ _NEIGHBOR_FULL_OBS_EXCLUSIVE_KEYS = (
     'GSP_INPUT_INCLUDE_GOAL', 'GSP_INPUT_INCLUDE_CYL_REL',
     'GSP_INPUT_INCLUDE_CYL_BEARING_DELTA', 'GSP_INPUT_FULL_PROX',
     'GSP_INPUT_INCLUDE_PAYLOAD_STATE', 'GSP_INPUT_INCLUDE_SELF_DYNAMICS',
-    'GSP_JEPA_ENABLED', 'GSP_ACTION_CONDITIONED', 'INDEPENDENT_LEARNING',
+    'GSP_JEPA_ENABLED', 'GSP_ACTION_CONDITIONED', 'INDEPENDENT_LEARNING', 'GSP_E2E_ENABLED',
 )
 
 
 def _validate_neighbor_full_obs(config, gsp, neighbors, broadcast, recurrent, attention,
-                                env_obs_size):
+                                env_obs_size, n_hop_neighbors):
     required = {'GSP': gsp, 'NEIGHBORS': neighbors}
     forbidden = {'BROADCAST': broadcast, 'RECURRENT': recurrent, 'ATTENTION': attention}
     forbidden.update({k: config.get(k, False) for k in _NEIGHBOR_FULL_OBS_EXCLUSIVE_KEYS})
@@ -1205,6 +1210,8 @@ def _validate_neighbor_full_obs(config, gsp, neighbors, broadcast, recurrent, at
         bad.append(f"GSP_INPUT_TEMPORAL_STACK_K={stack_k}")
     if env_obs_size is None:
         bad.append("env_obs_size=None")
+    if n_hop_neighbors != 1:
+        bad.append(f"n_hop_neighbors={n_hop_neighbors!r} (only 1 is supported)")
     if bad:
         raise ValueError(
             "GSP_INPUT_NEIGHBOR_FULL_OBS=True is incompatible with " + ", ".join(bad))
