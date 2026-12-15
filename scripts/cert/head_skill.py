@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "rl_code"))
 
 from scripts.cert.launch import launch  # noqa: E402
 from scripts.cert.probe_dataset import OBS_DIM, dump_strict_json, gsp_label  # noqa: E402
+from src.act_as_train import train_end_epsilon, train_h5_path  # noqa: E402
 from src.actor_layout import actor_input_layout  # noqa: E402
 from src.instrument_trace import checkpoint_digest  # noqa: E402
 
@@ -47,6 +48,10 @@ STATS_SUFFIX = "_feature_stats.npz"
 HEAD_PREFIX = "actor_"
 GSP_SLOT = (OBS_DIM, OBS_DIM + 1)
 HEAD_UPDATES = re.compile(r"GSP offset=(\d+) head_updates_per_episode=(\d+) attempts=(\d+)")
+ACT_ENGAGED = re.compile(r"TEST_ACT_AS_TRAIN ENGAGED .*?\bepsilon=(\S+)")
+ACT_EPSILON = 0.01
+ACT_CLAMP = 1.0
+ACT_NOISE_STD = (0.08, 0.12)
 LEARN_STEPS = re.compile(r"^Agent \d+ reward \S+ epsilon:\S+ steps: (\d+)$", re.MULTILINE)
 POOL_META = ("arm", "episode_time", "config")
 DIFFS = ("head_minus_const", "head_minus_persist")
@@ -107,6 +112,16 @@ def _check_eval(tr: dict, name: str, act_as_train: bool = False):
         if not np.allclose(tr["gsp_used"][seen], tr["gsp_pred"][seen] + tr["pred_noise"][seen],
                            rtol=0.0, atol=1e-9):
             raise ValueError(f"{name}: consumed prediction != clean head output + noise")
+        if not (tr["actor_action"] != tr["actor_greedy"]).any():
+            raise ValueError(f"{name}: act-as-train eval actor never explored "
+                             "(actor_action == actor_greedy on every row)")
+        inside = seen & (np.abs(tr["gsp_used"][:, 0]) < ACT_CLAMP)
+        if not inside.any():
+            raise ValueError(f"{name}: act-as-train eval has no unclamped prediction rows")
+        std = float(np.std(tr["pred_noise"][inside, 0]))
+        if not ACT_NOISE_STD[0] <= std <= ACT_NOISE_STD[1]:
+            raise ValueError(f"{name}: act-as-train prediction noise std {std} outside "
+                             f"{list(ACT_NOISE_STD)}")
         return
     if (tr["pred_noise"][seen] != 0).any():
         raise ValueError(f"{name}: nonzero prediction noise in eval")
@@ -367,6 +382,9 @@ def evaluate(out: Path, base: dict, seed: int, model_dir: Path, model_num: int,
     if train_seed != seed:
         raise ValueError(f"{model_dir}: train seed {train_seed} != --seed {seed}")
     full, head = checkpoint_digests(model_dir, model_num)
+    if act_as_train:
+        train_end_epsilon(train_h5_path(str(Path(model_dir) / f"Episode_{model_num}")),
+                          model_num, ACT_EPSILON)
     trace_dirs, eval_seeds, errors, seconds = [], [], [], []
     for k in range(first_episode_index, first_episode_index + n_episodes):
         start = time.monotonic()
@@ -374,6 +392,8 @@ def evaluate(out: Path, base: dict, seed: int, model_dir: Path, model_num: int,
             run = launch(out, config, 1, eval_seed(seed, k), True, model_num, model_dir,
                          None, None, TIMEOUT_PER_EPISODE_S)
         except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            if act_as_train and "TEST_ACT_AS_TRAIN" in str(exc):
+                raise
             errors.append({"episode": k, "seed": eval_seed(seed, k),
                            "error": "".join(traceback.format_exception_only(exc))[-2000:]})
             print(f"EVAL CRASHED episode={k} seed={eval_seed(seed, k)}: {exc}"[:500],
@@ -382,6 +402,8 @@ def evaluate(out: Path, base: dict, seed: int, model_dir: Path, model_num: int,
         if not run.trace or not run.trace["test_mode"].all():
             raise RuntimeError(f"{run.run_dir}: no test-mode trace from a finished run")
         _check_provenance(run, full, head)
+        if act_as_train:
+            _check_act_engaged(run)
         seconds.append(time.monotonic() - start)
         trace_dirs.append(str((run.run_dir / "trace").relative_to(out)))
         eval_seeds.append(eval_seed(seed, k))
@@ -391,7 +413,18 @@ def evaluate(out: Path, base: dict, seed: int, model_dir: Path, model_num: int,
             "n_episodes": n_episodes,
             "n_crashed": len(errors), "errors": errors, "trace_dirs": trace_dirs,
             "eval_seeds": eval_seeds, "seconds_per_episode": seconds,
-            **({"act_as_train": True} if act_as_train else {})}
+            **({"act_as_train": True} if act_as_train else {}),
+            **({"first_episode_index": first_episode_index} if first_episode_index else {})}
+
+
+def _check_act_engaged(run):
+    found = ACT_ENGAGED.findall(run.log_text)
+    if not found:
+        raise RuntimeError(f"{run.run_dir}: no 'TEST_ACT_AS_TRAIN ENGAGED' line in the run log")
+    for value in found:
+        if float(value) != ACT_EPSILON:
+            raise RuntimeError(f"{run.run_dir}: TEST_ACT_AS_TRAIN ENGAGED epsilon {value} != "
+                               f"{ACT_EPSILON}")
 
 
 def _check_design(summaries, trains):
