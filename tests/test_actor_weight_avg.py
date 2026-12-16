@@ -145,8 +145,28 @@ def test_averages_start_as_exact_copies_not_aliases():
     avg = ActorWeightAverage(q, [0.9])
     for k, v in q.state_dict().items():
         a = avg.averages[0.9][k]
-        assert torch.equal(a, v) and a.dtype == v.dtype and a.device == v.device
+        assert a.dtype == torch.float64
+        assert a.device == (torch.device("cpu") if v.device.type == "mps" else v.device)
+        assert torch.equal(a, v.cpu().double())
         assert a.data_ptr() != v.data_ptr()
+    assert all(v.dtype == torch.float32 and v.device.type == q.device.type
+               for v in q.state_dict().values())
+
+
+def test_float64_accumulation_keeps_tracking_tiny_differences():
+    net = _Net()
+    avg = ActorWeightAverage(net, [0.99999])
+    with torch.no_grad():
+        net.w.fill_(1.0001)
+    n, d = 200_000, 0.99999
+    for step in range(n):
+        avg.after_learn(net, step, step + 1)
+    avg0, cur = 1.0, float(net.w[0])
+    expected = cur + (avg0 - cur) * d ** n
+    got = avg.averages[d]["w"]
+    assert torch.allclose(got.double(), torch.full((2,), expected, dtype=torch.float64),
+                          rtol=0, atol=1e-7), (got, expected)
+    assert got.dtype == torch.float64
 
 
 OBS = 32
@@ -242,10 +262,10 @@ def test_update_only_on_actor_steps_and_matches_the_formula_computed_independent
             expected = {k: d * expected[k] + (1 - d) * s[k].double() for k in expected}
         got = {k: v.detach().cpu() for k, v in avg.averages[d].items()}
         for k in expected:
-            assert got[k].dtype == torch.float32
-            assert torch.allclose(got[k].double(), expected[k], rtol=0, atol=1e-6), (d, k)
-        assert any(not torch.allclose(got[k], snaps[-1][k]) for k in got)
-        assert any(not torch.allclose(got[k], snaps[0][k]) for k in got)
+            assert got[k].dtype == torch.float64
+            assert torch.allclose(got[k], expected[k], rtol=0, atol=1e-12), (d, k)
+        assert any(not torch.allclose(got[k], snaps[-1][k].double()) for k in got)
+        assert any(not torch.allclose(got[k], snaps[0][k].double()) for k in got)
 
 
 def test_save_writes_one_file_per_decay_next_to_the_raw_checkpoint(tmp_path):
@@ -264,7 +284,9 @@ def test_save_writes_one_file_per_decay_next_to_the_raw_checkpoint(tmp_path):
     for d, f in zip((0.99999, 0.9999), files):
         sd = torch.load(f, map_location="cpu")
         assert list(sd) == list(q.state_dict())
-        assert all(torch.equal(sd[k], avg.averages[d][k].cpu()) for k in sd)
+        for k, v in q.state_dict().items():
+            assert sd[k].dtype == v.dtype == torch.float32
+            assert torch.equal(sd[k], avg.averages[d][k].cpu().to(v.dtype))
 
 
 def test_engaged_line_and_h5_update_count(tmp_path):
