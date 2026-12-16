@@ -22,7 +22,8 @@ from scripts.cert.launch import launch  # noqa: E402
 from scripts.cert.probe_dataset import OBS_DIM, dump_strict_json, gsp_label  # noqa: E402
 from src.act_as_train import train_end_epsilon, train_h5_path  # noqa: E402
 from src.actor_weight_avg import (  # noqa: E402
-    AVG_INFIX, KEY as AVG_KEY, TEST_KEY as AVG_TEST_KEY, check_decays, check_tag)
+    AVG_INFIX, H5_UPDATES, KEY as AVG_KEY, TEST_KEY as AVG_TEST_KEY, check_decays, check_tag,
+    decay_tag)
 from src.actor_layout import actor_input_layout  # noqa: E402
 from src.instrument_trace import checkpoint_digest  # noqa: E402
 from src.vote_checkpoints import KEY as VOTE_KEY, vote_model_nums  # noqa: E402
@@ -355,6 +356,7 @@ def train(out: Path, base: dict, seed: int, episodes: int, episode_time: int | N
         if logged != [list(actor_avg_decays)]:
             raise RuntimeError(f"{run.run_dir}: ACTOR_WEIGHT_AVG_DECAYS ENGAGED lines {logged} != "
                                f"[{list(actor_avg_decays)}]")
+        avg_updates = _check_avg_outputs(run, actor_avg_decays)
     per_ep = [u["updates"] for u in updates]
     return {"run_dir": run.run_dir.name, "seed": seed, "episodes": episodes,
             "episode_time": int(config["EPISODE_TIME"]), "offset": offset,
@@ -362,8 +364,27 @@ def train(out: Path, base: dict, seed: int, episodes: int, episode_time: int | N
             "head_updates_total": sum(per_ep),
             "head_updates_per_episode_mean": float(np.mean(per_ep)),
             "seconds": seconds, "seconds_per_episode": seconds / episodes,
-            **({"actor_avg_decays": list(actor_avg_decays)}
+            **({"actor_avg_decays": list(actor_avg_decays), "actor_avg_updates": avg_updates}
                if actor_avg_decays is not None else {})}
+
+
+def _check_avg_outputs(run, decays) -> int:
+    """Every raw Episode_<k>_DDQN has its averaged copy per decay, and the run h5 recorded a
+    positive average-update count. Returns the count."""
+    raws = sorted(Path(run.model_dir).glob(f"Episode_*_{VOTE_ACTOR}"))
+    if not raws:
+        raise RuntimeError(f"{run.model_dir}: no raw actor checkpoint Episode_*_{VOTE_ACTOR}")
+    missing = [f"{p.name}{AVG_INFIX}{decay_tag(d)}" for p in raws for d in decays
+               if not Path(f"{p}{AVG_INFIX}{decay_tag(d)}").is_file()]
+    if missing:
+        raise RuntimeError(f"{run.model_dir}: averaged actor checkpoints missing: {missing}")
+    with h5py.File(run.h5_path, "r") as f:
+        if H5_UPDATES not in f.attrs:
+            raise RuntimeError(f"{run.h5_path}: no {H5_UPDATES} attr")
+        updates = int(f.attrs[H5_UPDATES])
+    if updates <= 0:
+        raise RuntimeError(f"{run.h5_path}: {H5_UPDATES} {updates} is not above 0")
+    return updates
 
 
 def _train_seed(model_dir: Path) -> int:

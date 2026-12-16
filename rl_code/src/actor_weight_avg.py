@@ -76,12 +76,25 @@ def avg_tag(config: dict, test: bool, independent_learning: bool, act_as_train: 
     return value
 
 
+def _accumulator(t):
+    """float64 copy of a float tensor (on CPU when its device has no float64, e.g. MPS);
+    a plain clone otherwise. Never moves or casts t itself."""
+    if not t.is_floating_point():
+        return t.detach().clone()
+    device = T.device('cpu') if t.device.type == 'mps' else t.device
+    return t.detach().to(device).to(T.float64, copy=True)
+
+
 class ActorWeightAverage:
+    """Averages accumulate in float64: with d = 0.99999 a float32 average stops moving once
+    |current - avg| is below ~0.3% of |avg|. Cast back to the live dtype only on save."""
+
     def __init__(self, q_eval, decays):
         self.decays = list(decays)
         self.updates = 0
-        self.averages = {d: {k: v.detach().clone() for k, v in q_eval.state_dict().items()}
-                         for d in self.decays}
+        live = q_eval.state_dict()
+        self.dtypes = {k: v.dtype for k, v in live.items()}
+        self.averages = {d: {k: _accumulator(v) for k, v in live.items()} for d in self.decays}
 
     def after_learn(self, q_eval, step_before: int, step_after: int) -> None:
         """Update once if the learn() call took one actor optimizer step. Every GSP-RL learn
@@ -93,20 +106,20 @@ class ActorWeightAverage:
         if taken != 1:
             raise RuntimeError(f"{KEY}: learn() advanced learn_step_counter by {taken} "
                                f"({step_before} -> {step_after}); expected 0 or 1")
-        current = q_eval.state_dict()
+        current = {k: _accumulator(v) for k, v in q_eval.state_dict().items()}
         for d, avg in self.averages.items():
             for k, cur in current.items():
                 if cur.is_floating_point():
-                    avg[k] = d * avg[k] + (1 - d) * cur.detach()
+                    avg[k].mul_(d).add_(cur, alpha=1 - d)
                 else:
-                    avg[k] = cur.detach().clone()
+                    avg[k] = cur.clone()
         self.updates += 1
 
     def save(self, path: str, name: str) -> list:
         files = []
         for d, avg in self.averages.items():
             files.append(f"{path}_{name}{AVG_INFIX}{decay_tag(d)}")
-            T.save(avg, files[-1])
+            T.save({k: v.to(self.dtypes[k]) for k, v in avg.items()}, files[-1])
         return files
 
     def engaged_line(self) -> str:

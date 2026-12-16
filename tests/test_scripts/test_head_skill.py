@@ -1437,7 +1437,13 @@ def _train_log(decays=None):
 def _fake_train_launch(tmp_path, seen, log):
     def fake_launch(out, config, *rest):
         seen.append(config)
-        return RunResult(None, None, log, None, tmp_path / "run")
+        run_dir = tmp_path / "run"
+        decays = config.get("ACTOR_WEIGHT_AVG_DECAYS")
+        if decays is None:
+            return RunResult(None, None, log, None, run_dir)
+        models = (run_dir / "Models" if (run_dir / "Models").exists()
+                  else _avg_train_run(run_dir, decays))
+        return RunResult(None, run_dir / "run.h5", log, models, run_dir)
     return fake_launch
 
 
@@ -1452,6 +1458,60 @@ def test_train_actor_avg_sets_key_checks_engaged_and_records(tmp_path, monkeypat
     monkeypatch.setattr(head_skill, "launch", _fake_train_launch(tmp_path, seen, _train_log()))
     out = head_skill.train(tmp_path, BASE, seed=2000, episodes=2, episode_time=None)
     assert "ACTOR_WEIGHT_AVG_DECAYS" not in seen[1] and "actor_avg_decays" not in out
+
+
+def _avg_train_run(run_dir, decays, updates=5, raw=(0, 10), missing=()):
+    import h5py
+    models = run_dir / "Models"
+    models.mkdir(parents=True)
+    for k in raw:
+        torch.save({"w": torch.zeros(1)}, models / f"Episode_{k}_DDQN")
+        for d in decays:
+            name = f"Episode_{k}_DDQN_avg_{str(d)[2:]}"
+            if name not in missing:
+                torch.save({"w": torch.ones(1)}, models / name)
+    torch.save({"w": torch.zeros(1)}, models / "Episode_10_actor_0_DDPG_intention")
+    with h5py.File(run_dir / "run.h5", "w") as f:
+        if updates is not None:
+            f.attrs["actor_weight_avg_updates"] = updates
+    return models
+
+
+def _fake_avg_train_launch(tmp_path, decays, **kwargs):
+    run_dir = tmp_path / "run"
+    models = _avg_train_run(run_dir, decays, **kwargs)
+
+    def fake_launch(out, config, *rest):
+        return RunResult(None, run_dir / "run.h5", _train_log(config.get(
+            "ACTOR_WEIGHT_AVG_DECAYS")), models, run_dir)
+    return fake_launch
+
+
+def test_train_actor_avg_records_the_h5_update_count(tmp_path, monkeypatch):
+    decays = [0.99999, 0.9999]
+    monkeypatch.setattr(head_skill, "launch", _fake_avg_train_launch(tmp_path, decays,
+                                                                     updates=1234))
+    out = head_skill.train(tmp_path, BASE, seed=2000, episodes=2, episode_time=None,
+                           actor_avg_decays=decays)
+    assert out["actor_avg_updates"] == 1234 and out["actor_avg_decays"] == decays
+    off = head_skill.train(tmp_path, BASE, seed=2000, episodes=2, episode_time=None)
+    assert not {k for k in off if k.startswith("actor_avg")}
+
+
+@pytest.mark.parametrize("kwargs,match", [
+    ({"missing": ("Episode_10_DDQN_avg_9999",)}, "Episode_10_DDQN_avg_9999"),
+    ({"missing": ("Episode_0_DDQN_avg_99999",)}, "Episode_0_DDQN_avg_99999"),
+    ({"raw": ()}, "no raw actor checkpoint"),
+    ({"updates": 0}, "actor_weight_avg_updates 0"),
+    ({"updates": None}, "no actor_weight_avg_updates"),
+])
+def test_train_actor_avg_requires_every_averaged_file_and_updates(tmp_path, monkeypatch,
+                                                                   kwargs, match):
+    decays = [0.99999, 0.9999]
+    monkeypatch.setattr(head_skill, "launch", _fake_avg_train_launch(tmp_path, decays, **kwargs))
+    with pytest.raises(RuntimeError, match=match):
+        head_skill.train(tmp_path, BASE, seed=2000, episodes=2, episode_time=None,
+                         actor_avg_decays=decays)
 
 
 @pytest.mark.parametrize("logged", [None, [0.99999], [0.9999, 0.99999]])
