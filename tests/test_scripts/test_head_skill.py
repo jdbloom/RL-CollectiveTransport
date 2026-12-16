@@ -30,7 +30,7 @@ def _label(old_deg, new_deg):
 
 
 def _write_episode(writer, theta, pred_of, test_mode=True, noise=0.0, used_of=None, steps=T,
-                   dup_env=None, dup_act=None, noise_of=None, act_of=None):
+                   dup_env=None, dup_act=None, noise_of=None, act_of=None, top_of=None):
     for t in range(steps + 1):
         writer.record_env(t, theta[t], np.zeros(R), np.zeros((R, 24)), np.zeros(R),
                           np.zeros((R, 2)), (0.0, 0.0), np.zeros((R, 3)))
@@ -44,6 +44,8 @@ def _write_episode(writer, theta, pred_of, test_mode=True, noise=0.0, used_of=No
             n = noise if noise_of is None or s == 1 else noise_of(s, i)
             acts = {} if act_of is None else dict(zip(("actor_action", "actor_greedy"),
                                                       act_of(s, i)))
+            if top_of is not None:
+                acts["vote_top_count"] = top_of(s, i)
             for _ in range(2 if (s, i) == dup_act else 1):
                 writer.record_act(s, i, 1, np.zeros(32), pred, SLOT, test_mode,
                                   np.array([0.0 if s == 1 else n]), used, "none", **acts)
@@ -376,18 +378,28 @@ def _digests(models, model_num):
     return full, head
 
 
-def _fake_launch(digest_models, model_num, calls, log_text=""):
+def _episode_h5(path, attrs, group="episode_0000"):
+    import h5py
+    with h5py.File(path, "a") as f:
+        f.create_group(group).attrs.update(attrs)
+
+
+def _fake_launch(digest_models, model_num, calls, log_text="", vote=False, success_of=None):
     full, head = _digests(digest_models, model_num)
 
     def fake(out, config, episodes, seed, test, mnum, model_dir, *rest):
         calls.append((config, seed))
         run_dir = out / f"run_{seed}"
-        w = TraceWriter(str(run_dir / "trace"), T)
+        w = TraceWriter(str(run_dir / "trace"), T, vote=vote)
         th = _thetas(seed % 7)
-        _write_episode(w, th, _exact(th))
+        _write_episode(w, th, _exact(th), **({"act_of": _explore_once,
+                                              "top_of": lambda s, i: 2 + (s % 2)}
+                                             if vote else {}))
         trace = dict(np.load(run_dir / "trace" / "trace_ep0.npz"))
         trace["weights_digest"] = np.array([full])
         trace["gsp_head_digest"] = np.array([head] * 3)
+        _episode_h5(run_dir / "x.h5",
+                    {"success": True if success_of is None else success_of(seed)})
         return RunResult(trace, run_dir / "x.h5", log_text, model_dir, run_dir)
     return fake
 
@@ -960,3 +972,260 @@ def test_report_records_act_as_train(tmp_path):
     r = report(evals, [], n_boot=50, design=False)
     assert r["act_as_train"] is True
     assert r["curves"]["2000"][0]["metrics"]["r2_head"] == pytest.approx(1.0)
+
+
+def test_eval_records_episode_success_from_the_run_h5(tmp_path, monkeypatch):
+    models = _checkpoint(tmp_path, 2000, 50)
+    monkeypatch.setattr(head_skill, "launch", _fake_launch(
+        models, 50, [], success_of=lambda seed: seed == 2000101))
+    out = evaluate(tmp_path / "e", BASE, seed=2000, model_dir=models, model_num=50,
+                   n_episodes=3, episode_time=None)
+    assert out["episode_success"] == [False, True, False]
+    assert out["eval_seeds"] == [2000100, 2000101, 2000102]
+
+
+def test_episode_success_reads_the_h5_success_attr(tmp_path):
+    for i, (attrs, expected) in enumerate([
+            ({"success": True}, True), ({"success": False}, False),
+            ({"success": np.bool_(True)}, True),
+            ({"success": True, "contact_terminated": True}, False),
+            ({"success": True, "contact_terminated": False}, True)]):
+        _episode_h5(tmp_path / f"{i}.h5", attrs)
+        assert head_skill.episode_success(tmp_path / f"{i}.h5") is expected
+
+
+def test_episode_success_fails_loud(tmp_path):
+    _episode_h5(tmp_path / "a.h5", {"timesteps": 3})
+    with pytest.raises(ValueError, match="no 'success'"):
+        head_skill.episode_success(tmp_path / "a.h5")
+    _episode_h5(tmp_path / "b.h5", {"success": True})
+    _episode_h5(tmp_path / "b.h5", {"success": True}, group="episode_0001")
+    with pytest.raises(ValueError, match="exactly one episode"):
+        head_skill.episode_success(tmp_path / "b.h5")
+    with pytest.raises(FileNotFoundError):
+        head_skill.episode_success(tmp_path / "none.h5")
+
+
+VOTE_NUMS = [30, 40, 50]
+
+
+def _vote_models(tmp_path):
+    models = _checkpoint(tmp_path, 2000, 50)
+    for k in (30, 40):
+        torch.save({"w": torch.full((2,), float(k))}, models / f"Episode_{k}_DDQN")
+    return models
+
+
+def _vote_digests(models, nums=VOTE_NUMS):
+    from src.instrument_trace import checkpoint_digest
+    return {k: checkpoint_digest({"DDQN": torch.load(models / f"Episode_{k}_DDQN")})
+            for k in nums}
+
+
+def _vote_log(models, nums=VOTE_NUMS, head=50, digests=None):
+    from src.vote_checkpoints import engaged_line
+    return "x INFO " + engaged_line(nums, head, _vote_digests(models, nums)
+                                    if digests is None else digests) + "\n"
+
+
+def _vote_eval(tmp_path, models, log_text, n_episodes=2, vote=True, **kwargs):
+    return evaluate(tmp_path / "e", BASE, seed=2000, model_dir=models, model_num=50,
+                    n_episodes=n_episodes, episode_time=None,
+                    vote_model_nums=VOTE_NUMS if vote else None, **kwargs)
+
+
+def test_eval_vote_sets_key_checks_engaged_and_records(tmp_path, monkeypatch):
+    models = _vote_models(tmp_path)
+    calls = []
+    monkeypatch.setattr(head_skill, "launch",
+                        _fake_launch(models, 50, calls, _vote_log(models), vote=True))
+    out = _vote_eval(tmp_path, models, None)
+    assert calls[0][0]["TEST_VOTE_MODEL_NUMS"] == VOTE_NUMS
+    assert out["vote_model_nums"] == VOTE_NUMS
+    assert out["vote_digests"] == {str(k): d for k, d in _vote_digests(models).items()}
+    assert out["vote_disagree_frac"] == pytest.approx(2 / (2 * T * R))
+    tops = [2 + (s % 2) for s in range(1, T + 1) for _ in range(R)]
+    assert out["vote_top_count_mean"] == pytest.approx(np.mean(tops))
+    out = evaluate(tmp_path / "e2", BASE, seed=2000, model_dir=models, model_num=50,
+                   n_episodes=1, episode_time=None)
+    assert "TEST_VOTE_MODEL_NUMS" not in calls[-1][0]
+    assert not {k for k in out if k.startswith("vote_")}
+
+
+def test_eval_vote_all_crashed_records_null_stats(tmp_path, monkeypatch):
+    models = _vote_models(tmp_path)
+
+    def crash(*args):
+        raise RuntimeError("Main.py exited 1: ARGoS")
+    monkeypatch.setattr(head_skill, "launch", crash)
+    out = _vote_eval(tmp_path, models, None)
+    assert out["n_crashed"] == 2
+    assert out["vote_disagree_frac"] is None and out["vote_top_count_mean"] is None
+
+
+@pytest.mark.parametrize("log_kwargs,match", [
+    (None, "no 'TEST_VOTE_MODEL_NUMS ENGAGED"),
+    ({"nums": [40, 50]}, "nums \\[40, 50\\]"),
+    ({"head": 40}, "head 40"),
+    ({"digests": {30: "a", 40: "b", 50: "c"}}, "digests"),
+])
+def test_eval_vote_requires_matching_engaged_line(tmp_path, monkeypatch, log_kwargs, match):
+    models = _vote_models(tmp_path)
+    if log_kwargs is None:
+        log = ""
+    else:
+        nums = log_kwargs.get("nums", VOTE_NUMS)
+        log = _vote_log(models, nums, log_kwargs.get("head", 50), log_kwargs.get("digests"))
+    monkeypatch.setattr(head_skill, "launch", _fake_launch(models, 50, [], log, vote=True))
+    with pytest.raises(RuntimeError, match=match):
+        _vote_eval(tmp_path, models, None)
+
+
+def test_eval_vote_requires_vote_top_count_in_trace(tmp_path, monkeypatch):
+    models = _vote_models(tmp_path)
+    monkeypatch.setattr(head_skill, "launch", _fake_launch(models, 50, [], _vote_log(models)))
+    with pytest.raises(RuntimeError, match="vote_top_count"):
+        _vote_eval(tmp_path, models, None)
+
+
+def test_eval_vote_prechecks_abort_before_launch(tmp_path, monkeypatch):
+    models = _vote_models(tmp_path)
+    calls = []
+    monkeypatch.setattr(head_skill, "launch", _fake_launch(models, 50, calls, vote=True))
+    with pytest.raises(ValueError, match="act_as_train"):
+        _vote_eval(tmp_path, models, None, act_as_train=True)
+    with pytest.raises(ValueError, match="max"):
+        evaluate(tmp_path / "e", BASE, seed=2000, model_dir=models, model_num=50,
+                 n_episodes=1, episode_time=None, vote_model_nums=[30, 40])
+    (models / "Episode_30_DDQN").unlink()
+    with pytest.raises(ValueError, match="Episode_30_DDQN"):
+        _vote_eval(tmp_path, models, None)
+    torch.save({"w": torch.full((2,), 40.0)}, models / "Episode_30_DDQN")
+    with pytest.raises(ValueError, match="identical"):
+        _vote_eval(tmp_path, models, None)
+    assert calls == []
+
+
+def test_eval_vote_engagement_failure_in_main_aborts_once(tmp_path, monkeypatch):
+    models = _vote_models(tmp_path)
+    calls = []
+
+    def failing(*args):
+        calls.append(args)
+        raise RuntimeError("Main.py exited 1:\nFileNotFoundError: TEST_VOTE_MODEL_NUMS: x")
+    monkeypatch.setattr(head_skill, "launch", failing)
+    with pytest.raises(RuntimeError, match="TEST_VOTE_MODEL_NUMS: x"):
+        _vote_eval(tmp_path, models, None, n_episodes=3)
+    assert len(calls) == 1
+
+
+def test_cli_eval_vote_model_nums(tmp_path, monkeypatch):
+    cfg = tmp_path / "c.yml"
+    cfg.write_text("EPISODE_TIME: 12\n")
+    got = []
+    monkeypatch.setattr(head_skill, "evaluate", lambda *a, **k: got.append(k) or {})
+    base = ["eval", "--config", str(cfg), "--seed", "1", "--episodes", "1", "--model-dir", "m",
+            "--model-num", "290", "--out", str(tmp_path / "o")]
+    main(base)
+    main(base + ["--vote-model-nums", "250,260,270,280,290"])
+    assert got[0]["vote_model_nums"] is None
+    assert got[1]["vote_model_nums"] == [250, 260, 270, 280, 290]
+
+
+@pytest.mark.parametrize("bad", ["290", "250,250", "250,x", ""])
+def test_cli_rejects_bad_vote_model_nums(bad):
+    with pytest.raises(SystemExit):
+        main(["eval", "--vote-model-nums", bad])
+
+
+def _mark_vote(evals, which, nums=VOTE_NUMS):
+    for d in which:
+        s = json.loads((evals[d] / "eval.json").read_text())
+        s["vote_model_nums"] = nums
+        (evals[d] / "eval.json").write_text(json.dumps(s))
+
+
+def test_report_rejects_mixed_vote_settings(tmp_path):
+    evals, trains = _design(tmp_path)
+    _mark_vote(evals, [0])
+    with pytest.raises(ValueError, match="mix vote_model_nums"):
+        report(evals, trains, n_boot=50)
+    _mark_vote(evals, range(1, len(evals)), [40, 50])
+    with pytest.raises(ValueError, match="mix vote_model_nums"):
+        report(evals, trains, n_boot=50)
+
+
+def test_report_records_vote_setting(tmp_path):
+    evals, _ = _design(tmp_path, seeds=(2000,), points=(0,), n_episodes=2)
+    assert "vote_model_nums" not in report(evals, [], n_boot=50, design=False)
+    _mark_vote(evals, [0])
+    assert report(evals, [], n_boot=50, design=False)["vote_model_nums"] == VOTE_NUMS
+
+
+def _vote_failures(tmp_path):
+    import traceback as tb
+    from src.vote_checkpoints import check_vote_config, load_voters, vote_model_nums
+    cfg = {"LEARNING_SCHEME": "DDQN", "MODEL_NUM": 50}
+    calls = [
+        lambda: vote_model_nums({"TEST_VOTE_MODEL_NUMS": [50]}),
+        lambda: vote_model_nums({"TEST_VOTE_MODEL_NUMS": [50, 50]}),
+        lambda: vote_model_nums({"TEST_VOTE_MODEL_NUMS": "40,50"}),
+        lambda: check_vote_config([40, 50], cfg, False, False, False),
+        lambda: check_vote_config([40, 50], {**cfg, "LEARNING_SCHEME": "TD3"}, True, False, False),
+        lambda: check_vote_config([40, 50], cfg, True, True, False),
+        lambda: check_vote_config([40, 50], cfg, True, False, True),
+        lambda: check_vote_config([40, 50], {**cfg, "BATCHED_ACTOR_FORWARD": True}, True, False,
+                                  False),
+        lambda: check_vote_config([40, 60], cfg, True, False, False),
+    ]
+    from tests.test_vote_checkpoints import _agent, _config, _models
+    agent = _agent()
+    same = _models(tmp_path / "same", agent, [40, 50], same=(40, 50))
+    distinct = _models(tmp_path / "distinct", _agent(), [40, 50])
+    noisy = _agent(_config(EVAL_EPSILON=0.1))
+    calls += [
+        lambda: load_voters(agent, str(same / "Episode_50"), [30, 50]),
+        lambda: load_voters(agent, str(same / "Episode_50"), [40, 50]),
+        lambda: load_voters(agent, str(distinct / "Episode_50"), [40, 50]),
+        lambda: load_voters(noisy, str(distinct / "Episode_50"), [40, 50]),
+    ]
+    out = []
+    for call in calls:
+        with pytest.raises(Exception) as info:
+            call()
+        out.append("".join(tb.format_exception_only(info.value)))
+    assert len(set(out)) == len(out)
+    return out
+
+
+def test_eval_vote_aborts_once_on_every_vote_failure_message_from_main(tmp_path, monkeypatch):
+    models = _vote_models(tmp_path)
+    for n, message in enumerate(_vote_failures(tmp_path)):
+        calls = []
+
+        def failing(*args, message=message):
+            calls.append(args)
+            raise RuntimeError("Main.py exited 1:\nINFO stuff\nTraceback (most recent call "
+                               "last):\n  File Main.py\n" + message)
+        monkeypatch.setattr(head_skill, "launch", failing)
+        with pytest.raises(RuntimeError, match="TEST_VOTE_MODEL_NUMS"):
+            evaluate(tmp_path / f"e{n}", BASE, seed=2000, model_dir=models, model_num=50,
+                     n_episodes=3, episode_time=None, vote_model_nums=VOTE_NUMS)
+        assert len(calls) == 1, message
+
+
+def test_eval_vote_ordinary_crash_is_recorded_like_a_non_vote_eval(tmp_path, monkeypatch):
+    models = _vote_models(tmp_path)
+    crash = RuntimeError("Main.py exited 1:\n" + _vote_log(models)
+                         + "Traceback (most recent call last):\n  File Main.py\n"
+                         "zmq.error.Again: Resource temporarily unavailable\n")
+
+    def failing(*args):
+        raise crash
+    monkeypatch.setattr(head_skill, "launch", failing)
+    voted = _vote_eval(tmp_path / "v", models, None, n_episodes=3)
+    plain = evaluate(tmp_path / "p" / "e", BASE, seed=2000, model_dir=models, model_num=50,
+                     n_episodes=3, episode_time=None)
+    assert voted["n_crashed"] == plain["n_crashed"] == 3
+    assert voted["errors"] == plain["errors"]
+    assert "TEST_VOTE_MODEL_NUMS ENGAGED" in voted["errors"][0]["error"]

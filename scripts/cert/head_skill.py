@@ -11,6 +11,7 @@ import time
 import traceback
 from pathlib import Path
 
+import h5py
 import numpy as np
 import torch
 import yaml
@@ -22,6 +23,7 @@ from scripts.cert.probe_dataset import OBS_DIM, dump_strict_json, gsp_label  # n
 from src.act_as_train import train_end_epsilon, train_h5_path  # noqa: E402
 from src.actor_layout import actor_input_layout  # noqa: E402
 from src.instrument_trace import checkpoint_digest  # noqa: E402
+from src.vote_checkpoints import KEY as VOTE_KEY, vote_model_nums  # noqa: E402
 
 ARM = "GSP-N"
 OFFSET = 1000
@@ -52,6 +54,11 @@ ACT_ENGAGED = re.compile(r"TEST_ACT_AS_TRAIN ENGAGED .*?\bepsilon=(\S+)")
 ACT_EPSILON = 0.01
 ACT_CLAMP = 1.0
 ACT_NOISE_STD = (0.08, 0.12)
+VOTE_ENGAGED = re.compile(r"TEST_VOTE_MODEL_NUMS ENGAGED nums=\[([^\]]*)\] head=(\d+) "
+                          r"digests=(\S+)")
+VOTE_ACTOR = "DDQN"
+VOTE_FAILURE = re.compile(r"^(ValueError|FileNotFoundError|RuntimeError): "
+                          r"TEST_VOTE_MODEL_NUMS(?! ENGAGED)[ :]", re.MULTILINE)
 LEARN_STEPS = re.compile(r"^Agent \d+ reward \S+ epsilon:\S+ steps: (\d+)$", re.MULTILINE)
 POOL_META = ("arm", "episode_time", "config")
 DIFFS = ("head_minus_const", "head_minus_persist")
@@ -66,10 +73,12 @@ def eval_seed(train_seed: int, k: int) -> int:
 
 
 def _config(base: dict, episode_time: int | None, trace: bool, offset: int,
-            act_as_train: bool = False) -> dict:
+            act_as_train: bool = False, vote_nums=None) -> dict:
     config = {**base, "GSP_LEARNING_FREQUENCY": offset, "INSTRUMENT_TRACE": trace}
     if act_as_train:
         config["TEST_ACT_AS_TRAIN"] = True
+    if vote_nums is not None:
+        config[VOTE_KEY] = list(vote_nums)
     if episode_time is not None:
         config["EPISODE_TIME"] = episode_time
     arm, _ = actor_input_layout(config, OBS_DIM, 1)
@@ -374,10 +383,40 @@ def _check_provenance(run, full: str, head: str):
                          f"{head}")
 
 
+def vote_digests(model_dir: Path, nums, model_num: int) -> dict:
+    if max(nums) != model_num:
+        raise ValueError(f"vote checkpoints {nums}: max {max(nums)} != model_num {model_num}")
+    digests = {}
+    for k in nums:
+        path = Path(model_dir) / f"Episode_{k}_{VOTE_ACTOR}"
+        if not path.is_file():
+            raise ValueError(f"no vote actor checkpoint {path}")
+        digests[k] = checkpoint_digest({VOTE_ACTOR: torch.load(path, map_location="cpu")})
+    if len(set(digests.values())) != len(digests):
+        raise ValueError(f"vote checkpoints {nums} include identical actor weights")
+    return digests
+
+
+def episode_success(h5_path) -> bool:
+    """Main's per-episode h5 attr `success` (any step with reached_goal), counted as a failure
+    when the obstacle-contact rule logically terminated the episode (contact_terminated)."""
+    with h5py.File(h5_path, "r") as f:
+        groups = [k for k in f if k.startswith("episode_")]
+        if len(groups) != 1:
+            raise ValueError(f"{h5_path}: expected exactly one episode group, got {groups}")
+        attrs = f[groups[0]].attrs
+        if "success" not in attrs:
+            raise ValueError(f"{h5_path}/{groups[0]}: no 'success' attr")
+        return bool(attrs["success"]) and not bool(attrs.get("contact_terminated", False))
+
+
 def evaluate(out: Path, base: dict, seed: int, model_dir: Path, model_num: int,
              n_episodes: int, episode_time: int | None, offset: int = OFFSET,
-             act_as_train: bool = False, first_episode_index: int = 0) -> dict:
-    config = _config(base, episode_time, True, offset, act_as_train)
+             act_as_train: bool = False, first_episode_index: int = 0,
+             vote_model_nums=None) -> dict:
+    if act_as_train and vote_model_nums is not None:
+        raise ValueError("vote_model_nums cannot be combined with act_as_train")
+    config = _config(base, episode_time, True, offset, act_as_train, vote_model_nums)
     train_seed = _train_seed(model_dir)
     if train_seed != seed:
         raise ValueError(f"{model_dir}: train seed {train_seed} != --seed {seed}")
@@ -385,7 +424,11 @@ def evaluate(out: Path, base: dict, seed: int, model_dir: Path, model_num: int,
     if act_as_train:
         train_end_epsilon(train_h5_path(str(Path(model_dir) / f"Episode_{model_num}")),
                           model_num, ACT_EPSILON)
-    trace_dirs, eval_seeds, errors, seconds = [], [], [], []
+    votes = None
+    if vote_model_nums is not None:
+        votes = vote_digests(model_dir, vote_model_nums, model_num)
+    trace_dirs, eval_seeds, errors, seconds, success = [], [], [], [], []
+    n_rows = n_disagree = top_sum = 0
     for k in range(first_episode_index, first_episode_index + n_episodes):
         start = time.monotonic()
         try:
@@ -393,6 +436,8 @@ def evaluate(out: Path, base: dict, seed: int, model_dir: Path, model_num: int,
                          None, None, TIMEOUT_PER_EPISODE_S)
         except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
             if act_as_train and "TEST_ACT_AS_TRAIN" in str(exc):
+                raise
+            if votes is not None and VOTE_FAILURE.search(str(exc)):
                 raise
             errors.append({"episode": k, "seed": eval_seed(seed, k),
                            "error": "".join(traceback.format_exception_only(exc))[-2000:]})
@@ -404,6 +449,12 @@ def evaluate(out: Path, base: dict, seed: int, model_dir: Path, model_num: int,
         _check_provenance(run, full, head)
         if act_as_train:
             _check_act_engaged(run)
+        if votes is not None:
+            _check_vote_engaged(run, vote_model_nums, model_num, votes)
+            n_rows += run.trace["actor_action"].size
+            n_disagree += int(np.sum(run.trace["actor_action"] != run.trace["actor_greedy"]))
+            top_sum += int(np.sum(run.trace["vote_top_count"]))
+        success.append(episode_success(run.h5_path))
         seconds.append(time.monotonic() - start)
         trace_dirs.append(str((run.run_dir / "trace").relative_to(out)))
         eval_seeds.append(eval_seed(seed, k))
@@ -412,8 +463,14 @@ def evaluate(out: Path, base: dict, seed: int, model_dir: Path, model_num: int,
             "episode_time": int(config["EPISODE_TIME"]), "offset": offset,
             "n_episodes": n_episodes,
             "n_crashed": len(errors), "errors": errors, "trace_dirs": trace_dirs,
-            "eval_seeds": eval_seeds, "seconds_per_episode": seconds,
+            "eval_seeds": eval_seeds, "episode_success": success,
+            "seconds_per_episode": seconds,
             **({"act_as_train": True} if act_as_train else {}),
+            **({"vote_model_nums": list(vote_model_nums),
+                "vote_digests": {str(k): d for k, d in votes.items()},
+                "vote_disagree_frac": n_disagree / n_rows if n_rows else None,
+                "vote_top_count_mean": top_sum / n_rows if n_rows else None}
+               if votes is not None else {}),
             **({"first_episode_index": first_episode_index} if first_episode_index else {})}
 
 
@@ -425,6 +482,24 @@ def _check_act_engaged(run):
         if float(value) != ACT_EPSILON:
             raise RuntimeError(f"{run.run_dir}: TEST_ACT_AS_TRAIN ENGAGED epsilon {value} != "
                                f"{ACT_EPSILON}")
+
+
+def _check_vote_engaged(run, nums, model_num: int, digests: dict):
+    found = VOTE_ENGAGED.findall(run.log_text)
+    if not found:
+        raise RuntimeError(f"{run.run_dir}: no 'TEST_VOTE_MODEL_NUMS ENGAGED' line in the run log")
+    for listed, head, logged in found:
+        got = [int(x) for x in listed.split(",")]
+        if got != list(nums):
+            raise RuntimeError(f"{run.run_dir}: ENGAGED nums {got} != {list(nums)}")
+        if int(head) != model_num:
+            raise RuntimeError(f"{run.run_dir}: ENGAGED head {head} != {model_num}")
+        pairs = dict(kv.split(":") for kv in logged.split(","))
+        if {int(k): d for k, d in pairs.items()} != digests:
+            raise RuntimeError(f"{run.run_dir}: ENGAGED actor digests differ from the "
+                               "checkpoint files")
+    if "vote_top_count" not in run.trace:
+        raise RuntimeError(f"{run.run_dir}: vote run trace has no vote_top_count")
 
 
 def _check_design(summaries, trains):
@@ -494,6 +569,10 @@ def report(eval_dirs, train_dirs, n_boot: int, design: bool = True,
     if len(act_values) != 1:
         raise ValueError("eval summaries mix act_as_train values")
     act_as_train = act_values.pop()
+    vote_values = {json.dumps(s.get("vote_model_nums")) for _, s in summaries}
+    if len(vote_values) != 1:
+        raise ValueError(f"eval summaries mix vote_model_nums settings: {sorted(vote_values)}")
+    vote_nums = json.loads(vote_values.pop())
     if design:
         _check_design(summaries, trains)
     episode_time = int(summaries[0][1]["episode_time"])
@@ -515,6 +594,7 @@ def report(eval_dirs, train_dirs, n_boot: int, design: bool = True,
     return {"design": PRE_REGISTERED if design else NOT_PRE_REGISTERED,
             "arm": ARM, "offset": offset, "final_point": FINAL_POINT,
             **({"act_as_train": True} if act_as_train else {}),
+            **({"vote_model_nums": vote_nums} if vote_nums is not None else {}),
             **{f: summaries[0][1][f] for f in POOL_META},
             "curves": curves,
             "primary": verdict12(final, design),
@@ -540,6 +620,13 @@ def _first_index(text: str) -> int:
     return value
 
 
+def _vote_nums(text: str):
+    try:
+        return vote_model_nums({VOTE_KEY: [int(x) for x in text.split(",")]})
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc))
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -555,6 +642,7 @@ def main(argv=None):
     sub.choices["eval"].add_argument("--model-num", type=int, required=True)
     sub.choices["eval"].add_argument("--act-as-train", action="store_true")
     sub.choices["eval"].add_argument("--first-episode-index", type=_first_index, default=0)
+    sub.choices["eval"].add_argument("--vote-model-nums", type=_vote_nums, default=None)
     rp = sub.add_parser("report")
     rp.add_argument("--eval", nargs="+", required=True)
     rp.add_argument("--train", nargs="*", default=[])
@@ -583,7 +671,8 @@ def main(argv=None):
     else:
         result = evaluate(out, base, a.seed, Path(a.model_dir), a.model_num, a.episodes,
                           a.episode_time, offset=a.offset, act_as_train=a.act_as_train,
-                          first_episode_index=a.first_episode_index)
+                          first_episode_index=a.first_episode_index,
+                          vote_model_nums=a.vote_model_nums)
     result["config"] = str(a.config)
     dump_strict_json(result, out / f"{a.cmd}.json")
 

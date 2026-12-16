@@ -5,16 +5,18 @@ import numpy as np
 
 NO_SLOT = (-1, -1)
 _ACT_DTYPES = {"policy_id": np.int64, "ablation_mode": np.str_,
-               "actor_action": np.int64, "actor_greedy": np.int64}
+               "actor_action": np.int64, "actor_greedy": np.int64,
+               "vote_top_count": np.int64}
 NO_ACTION = -1
 ENV_KEYS = ("env_step", "obj_heading", "prox_filtered", "prox_raw", "angle_to_cyl",
             "robot_xy", "obj_xy", "force_stat")
 
 
 class TraceWriter:
-    def __init__(self, path: str, max_steps: int):
+    def __init__(self, path: str, max_steps: int, vote: bool = False):
         self.path = path
         self.max_steps = int(max_steps)
+        self.vote = vote
         self.episode = 0
         os.makedirs(path, exist_ok=True)
         self._reset()
@@ -24,6 +26,8 @@ class TraceWriter:
                                      "gsp_slot", "test_mode", "pred_noise", "gsp_used",
                                      "ablation_mode", "actor_action", "actor_greedy",
                                      "feature_stats", "gsp_head_input")}
+        if self.vote:
+            self._act["vote_top_count"] = []
         self._learn = {k: [] for k in ("actor_step", "gsp_step", "gsp_attempt",
                                         "gsp_head_digest")}
         self._reward = {k: [] for k in ("rew_step", "rew_robot", "env_reward", "shaping",
@@ -34,10 +38,13 @@ class TraceWriter:
     def record_act(self, step: int, robot: int, policy_id: int, actor_input: np.ndarray,
                    gsp_pred, gsp_slot, test_mode: bool, pred_noise, gsp_used,
                    ablation_mode: str, actor_action=None, actor_greedy=None,
-                   feature_stats=None, gsp_head_input=None):
+                   feature_stats=None, gsp_head_input=None, vote_top_count=None):
         if step > self.max_steps:
             raise RuntimeError(
                 f"INSTRUMENT_TRACE: step {step} exceeds max_steps {self.max_steps}")
+        if self.vote != (vote_top_count is not None):
+            raise ValueError(f"INSTRUMENT_TRACE: vote_top_count={vote_top_count!r} with "
+                             f"vote={self.vote}")
         self._act["step"].append(int(step))
         self._act["robot"].append(int(robot))
         self._act["policy_id"].append(int(policy_id))
@@ -52,6 +59,8 @@ class TraceWriter:
         self._act["actor_greedy"].append(NO_ACTION if actor_greedy is None else int(actor_greedy))
         self._act["feature_stats"].append(_vector(feature_stats))
         self._act["gsp_head_input"].append(_vector(gsp_head_input))
+        if self.vote:
+            self._act["vote_top_count"].append(int(vote_top_count))
 
     def record_env(self, step: int, obj_heading: float, prox_filtered, prox_raw,
                    angle_to_cyl, robot_xy, obj_xy, force_stat):
