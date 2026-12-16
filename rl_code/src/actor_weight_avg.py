@@ -31,10 +31,7 @@ def _check_actor(key: str, config: dict, independent_learning: bool) -> None:
         raise ValueError(f"{key} requires the shared CTDE model (--independent_learning off)")
 
 
-def avg_decays(config: dict, test: bool, independent_learning: bool):
-    value = config.get(KEY)
-    if value is None:
-        return None
+def check_decays(value) -> list:
     if not isinstance(value, list) or not value or not all(
             isinstance(d, float) and 0.0 < d < 1.0 for d in value):
         raise ValueError(f"{KEY} must be a non-empty list of floats in (0, 1), got {value!r}")
@@ -43,10 +40,24 @@ def avg_decays(config: dict, test: bool, independent_learning: bool):
     tags = [decay_tag(d) for d in value]
     if len(set(tags)) != len(tags):
         raise ValueError(f"{KEY}: decays {value!r} map to colliding file tags {tags}")
+    return list(value)
+
+
+def avg_decays(config: dict, test: bool, independent_learning: bool):
+    value = config.get(KEY)
+    if value is None:
+        return None
+    value = check_decays(value)
     if test:
         raise ValueError(f"{KEY} is a training key; it does nothing under --test")
     _check_actor(KEY, config, independent_learning)
-    return list(value)
+    return value
+
+
+def check_tag(value) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"\d+", value):
+        raise ValueError(f"{TEST_KEY} must be a string of digits such as '99999', got {value!r}")
+    return value
 
 
 def avg_tag(config: dict, test: bool, independent_learning: bool, act_as_train: bool,
@@ -54,8 +65,7 @@ def avg_tag(config: dict, test: bool, independent_learning: bool, act_as_train: 
     value = config.get(TEST_KEY)
     if value is None:
         return None
-    if not isinstance(value, str) or not re.fullmatch(r"\d+", value):
-        raise ValueError(f"{TEST_KEY} must be a string of digits such as '99999', got {value!r}")
+    check_tag(value)
     if not test:
         raise ValueError(f"{TEST_KEY} requires test mode (--test)")
     _check_actor(TEST_KEY, config, independent_learning)

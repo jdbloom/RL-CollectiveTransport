@@ -1229,3 +1229,279 @@ def test_eval_vote_ordinary_crash_is_recorded_like_a_non_vote_eval(tmp_path, mon
     assert voted["n_crashed"] == plain["n_crashed"] == 3
     assert voted["errors"] == plain["errors"]
     assert "TEST_VOTE_MODEL_NUMS ENGAGED" in voted["errors"][0]["error"]
+
+
+AVG_TAG = "99999"
+
+
+def _avg_models(tmp_path, same=False):
+    models = _checkpoint(tmp_path, 2000, 50)
+    raw = torch.load(models / "Episode_50_DDQN")
+    torch.save(raw if same else {"w": raw["w"] + 1.0}, models / f"Episode_50_DDQN_avg_{AVG_TAG}")
+    torch.save({"w": torch.zeros(3)}, models / "Episode_50_DDQN_avg_9999")
+    return models
+
+
+def _avg_digests(models, tag=AVG_TAG):
+    from src.instrument_trace import checkpoint_digest
+    raw = checkpoint_digest({"DDQN": torch.load(models / "Episode_50_DDQN")})
+    avg = checkpoint_digest({"DDQN": torch.load(models / f"Episode_50_DDQN_avg_{tag}")})
+    return avg, raw
+
+
+def _acting_full(models, tag=None):
+    from src.instrument_trace import checkpoint_digest
+    prefix = "Episode_50_"
+    sds = {p.name[len(prefix):]: torch.load(p) for p in models.glob(prefix + "*")
+           if "_avg_" not in p.name}
+    if tag is not None:
+        sds["DDQN"] = torch.load(models / f"{prefix}DDQN_avg_{tag}")
+    return checkpoint_digest(sds)
+
+
+def _avg_log(models, tag=AVG_TAG, digest=None, raw=None):
+    from src.actor_weight_avg import tag_engaged_line
+    avg, raw_d = _avg_digests(models)
+    return "x INFO " + tag_engaged_line(tag, avg if digest is None else digest,
+                                        raw_d if raw is None else raw) + "\n"
+
+
+def _avg_launch(models, calls, log_text, full):
+    fake = _fake_launch(models, 50, calls, log_text)
+
+    def launch(*args):
+        run = fake(*args)
+        run.trace["weights_digest"] = np.array([full])
+        return run
+    return launch
+
+
+def _avg_eval(tmp_path, models, n_episodes=2, **kwargs):
+    return evaluate(tmp_path / "e", BASE, seed=2000, model_dir=models, model_num=50,
+                    n_episodes=n_episodes, episode_time=None, **kwargs)
+
+
+def test_eval_actor_avg_sets_key_checks_engaged_and_records(tmp_path, monkeypatch):
+    models = _avg_models(tmp_path)
+    calls = []
+    monkeypatch.setattr(head_skill, "launch", _avg_launch(models, calls, _avg_log(models),
+                                                          _acting_full(models, AVG_TAG)))
+    out = _avg_eval(tmp_path, models, actor_avg_tag=AVG_TAG)
+    avg, raw = _avg_digests(models)
+    assert calls[0][0]["TEST_ACTOR_AVG_TAG"] == AVG_TAG
+    assert out["actor_avg_tag"] == AVG_TAG
+    assert out["actor_avg_digest"] == avg and out["actor_avg_raw_digest"] == raw
+    assert out["checkpoint_digest"] == _acting_full(models, AVG_TAG)
+    assert out["n_crashed"] == 0 and len(out["trace_dirs"]) == 2
+
+
+def test_eval_without_tag_ignores_averaged_files_in_the_checkpoint_digest(tmp_path, monkeypatch):
+    models = _avg_models(tmp_path)
+    calls = []
+    monkeypatch.setattr(head_skill, "launch", _avg_launch(models, calls, "",
+                                                          _acting_full(models)))
+    out = _avg_eval(tmp_path, models)
+    assert "TEST_ACTOR_AVG_TAG" not in calls[0][0]
+    assert not {k for k in out if k.startswith("actor_avg")}
+    assert out["checkpoint_digest"] == _acting_full(models)
+
+
+def test_eval_actor_avg_rejects_a_trace_of_the_raw_actor(tmp_path, monkeypatch):
+    models = _avg_models(tmp_path)
+    monkeypatch.setattr(head_skill, "launch", _avg_launch(models, [], _avg_log(models),
+                                                          _acting_full(models)))
+    with pytest.raises(ValueError, match="trace weights digest"):
+        _avg_eval(tmp_path, models, actor_avg_tag=AVG_TAG)
+
+
+@pytest.mark.parametrize("log_kwargs,match", [
+    (None, "no 'TEST_ACTOR_AVG_TAG ENGAGED"),
+    ({"tag": "9999"}, "tag 9999"),
+    ({"digest": "a" * 64}, "digest"),
+    ({"raw": "b" * 64}, "raw_digest"),
+])
+def test_eval_actor_avg_requires_matching_engaged_line(tmp_path, monkeypatch, log_kwargs, match):
+    models = _avg_models(tmp_path)
+    log = "" if log_kwargs is None else _avg_log(models, **log_kwargs)
+    monkeypatch.setattr(head_skill, "launch", _avg_launch(models, [], log,
+                                                          _acting_full(models, AVG_TAG)))
+    with pytest.raises(RuntimeError, match=match):
+        _avg_eval(tmp_path, models, actor_avg_tag=AVG_TAG)
+
+
+def test_eval_actor_avg_prechecks_abort_before_launch(tmp_path, monkeypatch):
+    models = _avg_models(tmp_path)
+    calls = []
+    monkeypatch.setattr(head_skill, "launch", _avg_launch(models, calls, "", ""))
+    with pytest.raises(ValueError, match="vote_model_nums"):
+        _avg_eval(tmp_path, models, actor_avg_tag=AVG_TAG, vote_model_nums=[40, 50])
+    with pytest.raises(ValueError, match="act_as_train"):
+        _avg_eval(tmp_path, models, actor_avg_tag=AVG_TAG, act_as_train=True)
+    with pytest.raises(ValueError, match="Episode_50_DDQN_avg_999"):
+        _avg_eval(tmp_path, models, actor_avg_tag="999")
+    same = _avg_models(tmp_path / "same", same=True)
+    with pytest.raises(ValueError, match="same weights"):
+        _avg_eval(tmp_path, same, actor_avg_tag=AVG_TAG)
+    assert calls == []
+
+
+def _avg_failures(tmp_path):
+    import traceback as tb
+    from src.actor_weight_avg import avg_tag, load_avg_actor
+    from tests.test_actor_weight_avg import _checkpoint_with_avg, _loaded
+    cfg = {"LEARNING_SCHEME": "DDQN", "TEST_ACTOR_AVG_TAG": AVG_TAG}
+    prefix = _checkpoint_with_avg(tmp_path / "ok")
+    same = _checkpoint_with_avg(tmp_path / "same", same=True)
+    calls = [
+        lambda: avg_tag({**cfg, "TEST_ACTOR_AVG_TAG": 99999}, True, False, False, None),
+        lambda: avg_tag(cfg, False, False, False, None),
+        lambda: avg_tag({**cfg, "LEARNING_SCHEME": "TD3"}, True, False, False, None),
+        lambda: avg_tag(cfg, True, True, False, None),
+        lambda: avg_tag(cfg, True, False, True, None),
+        lambda: avg_tag(cfg, True, False, False, [40, 50]),
+        lambda: load_avg_actor(_loaded(prefix), prefix, "9999"),
+        lambda: load_avg_actor(_loaded(same), same, AVG_TAG),
+    ]
+    out = []
+    for call in calls:
+        with pytest.raises(Exception) as info:
+            call()
+        out.append("".join(tb.format_exception_only(info.value)))
+    assert len(set(out)) == len(out)
+    return out
+
+
+def test_eval_actor_avg_aborts_once_on_every_failure_message_from_main(tmp_path, monkeypatch):
+    (tmp_path / "ok").mkdir()
+    (tmp_path / "same").mkdir()
+    models = _avg_models(tmp_path / "m")
+    for n, message in enumerate(_avg_failures(tmp_path)):
+        calls = []
+
+        def failing(*args, message=message):
+            calls.append(args)
+            raise RuntimeError("Main.py exited 1:\nINFO stuff\nTraceback (most recent call "
+                               "last):\n  File Main.py\n" + message)
+        monkeypatch.setattr(head_skill, "launch", failing)
+        with pytest.raises(RuntimeError, match="TEST_ACTOR_AVG_TAG"):
+            evaluate(tmp_path / f"e{n}", BASE, seed=2000, model_dir=models, model_num=50,
+                     n_episodes=3, episode_time=None, actor_avg_tag=AVG_TAG)
+        assert len(calls) == 1, message
+
+
+def test_eval_actor_avg_ordinary_crash_is_recorded_like_a_plain_eval(tmp_path, monkeypatch):
+    models = _avg_models(tmp_path)
+    crash = RuntimeError("Main.py exited 1:\n" + _avg_log(models)
+                         + "Traceback (most recent call last):\n  File Main.py\n"
+                         "zmq.error.Again: Resource temporarily unavailable\n")
+
+    def failing(*args):
+        raise crash
+    monkeypatch.setattr(head_skill, "launch", failing)
+    averaged = evaluate(tmp_path / "a" / "e", BASE, seed=2000, model_dir=models, model_num=50,
+                        n_episodes=3, episode_time=None, actor_avg_tag=AVG_TAG)
+    plain = evaluate(tmp_path / "p" / "e", BASE, seed=2000, model_dir=models, model_num=50,
+                     n_episodes=3, episode_time=None)
+    assert averaged["n_crashed"] == plain["n_crashed"] == 3
+    assert averaged["errors"] == plain["errors"]
+    assert "TEST_ACTOR_AVG_TAG ENGAGED" in averaged["errors"][0]["error"]
+
+
+def test_cli_eval_actor_avg_tag(tmp_path, monkeypatch):
+    cfg = tmp_path / "c.yml"
+    cfg.write_text("EPISODE_TIME: 12\n")
+    got = []
+    monkeypatch.setattr(head_skill, "evaluate", lambda *a, **k: got.append(k) or {})
+    base = ["eval", "--config", str(cfg), "--seed", "1", "--episodes", "1", "--model-dir", "m",
+            "--model-num", "290", "--out", str(tmp_path / "o")]
+    main(base)
+    main(base + ["--actor-avg-tag", "99999"])
+    assert got[0]["actor_avg_tag"] is None and got[1]["actor_avg_tag"] == "99999"
+
+
+@pytest.mark.parametrize("bad", ["0.99999", "x", "", "-1"])
+def test_cli_rejects_bad_actor_avg_tag(bad):
+    with pytest.raises(SystemExit):
+        main(["eval", "--actor-avg-tag", bad])
+
+
+def _train_log(decays=None):
+    from src.actor_weight_avg import ActorWeightAverage
+    line = "" if decays is None else (
+        "x INFO " + ActorWeightAverage(torch.nn.Linear(1, 1), decays).engaged_line() + "\n")
+    return line + "GSP ENGAGED arm=GSP-N\n" + "".join(
+        f"GSP offset=1000 head_updates_per_episode=3 attempts=4\nAgent 0 reward 1.0 "
+        f"epsilon:0.5 steps: {i}\n" for i in range(2))
+
+
+def _fake_train_launch(tmp_path, seen, log):
+    def fake_launch(out, config, *rest):
+        seen.append(config)
+        return RunResult(None, None, log, None, tmp_path / "run")
+    return fake_launch
+
+
+def test_train_actor_avg_sets_key_checks_engaged_and_records(tmp_path, monkeypatch):
+    seen = []
+    decays = [0.99999, 0.9999]
+    monkeypatch.setattr(head_skill, "launch", _fake_train_launch(tmp_path, seen,
+                                                                 _train_log(decays)))
+    out = head_skill.train(tmp_path, BASE, seed=2000, episodes=2, episode_time=None,
+                           actor_avg_decays=decays)
+    assert seen[0]["ACTOR_WEIGHT_AVG_DECAYS"] == decays and out["actor_avg_decays"] == decays
+    monkeypatch.setattr(head_skill, "launch", _fake_train_launch(tmp_path, seen, _train_log()))
+    out = head_skill.train(tmp_path, BASE, seed=2000, episodes=2, episode_time=None)
+    assert "ACTOR_WEIGHT_AVG_DECAYS" not in seen[1] and "actor_avg_decays" not in out
+
+
+@pytest.mark.parametrize("logged", [None, [0.99999], [0.9999, 0.99999]])
+def test_train_actor_avg_requires_matching_engaged_line(tmp_path, monkeypatch, logged):
+    monkeypatch.setattr(head_skill, "launch", _fake_train_launch(tmp_path, [],
+                                                                 _train_log(logged)))
+    with pytest.raises(RuntimeError, match="ACTOR_WEIGHT_AVG_DECAYS ENGAGED"):
+        head_skill.train(tmp_path, BASE, seed=2000, episodes=2, episode_time=None,
+                         actor_avg_decays=[0.99999, 0.9999])
+
+
+def test_cli_train_actor_avg_decays(tmp_path, monkeypatch):
+    cfg = tmp_path / "c.yml"
+    cfg.write_text("EPISODE_TIME: 12\n")
+    got = []
+    monkeypatch.setattr(head_skill, "train", lambda *a, **k: got.append(k) or {})
+    base = ["train", "--config", str(cfg), "--seed", "1", "--episodes", "1",
+            "--out", str(tmp_path / "o")]
+    main(base)
+    main(base + ["--actor-avg-decays", "0.99999,0.9999"])
+    assert got[0]["actor_avg_decays"] is None
+    assert got[1]["actor_avg_decays"] == [0.99999, 0.9999]
+    assert json.loads((tmp_path / "o" / "train.json").read_text()) == {"config": str(cfg)}
+
+
+@pytest.mark.parametrize("bad", ["1.0", "0.9,0.9", "x", "", "0", "1e-05"])
+def test_cli_rejects_bad_actor_avg_decays(bad):
+    with pytest.raises(SystemExit):
+        main(["train", "--actor-avg-decays", bad])
+
+
+def _mark_avg(evals, which, tag=AVG_TAG):
+    for d in which:
+        s = json.loads((evals[d] / "eval.json").read_text())
+        s["actor_avg_tag"] = tag
+        (evals[d] / "eval.json").write_text(json.dumps(s))
+
+
+def test_report_rejects_mixed_actor_avg_settings(tmp_path):
+    evals, trains = _design(tmp_path)
+    _mark_avg(evals, [0])
+    with pytest.raises(ValueError, match="mix actor_avg_tag"):
+        report(evals, trains, n_boot=50)
+    _mark_avg(evals, range(1, len(evals)), "9999")
+    with pytest.raises(ValueError, match="mix actor_avg_tag"):
+        report(evals, trains, n_boot=50)
+
+
+def test_report_records_actor_avg_setting(tmp_path):
+    evals, _ = _design(tmp_path, seeds=(2000,), points=(0,), n_episodes=2)
+    assert "actor_avg_tag" not in report(evals, [], n_boot=50, design=False)
+    _mark_avg(evals, [0])
+    assert report(evals, [], n_boot=50, design=False)["actor_avg_tag"] == AVG_TAG
