@@ -345,3 +345,27 @@ def test_main_trace_records_the_voted_action_and_top_count():
     assert "actor_greedy=model.DQN_DDQN_choose_action(\n" in call
     assert "agent_states[i], model.networks)" in call
     assert "vote_top_count=_vote_top[i]" in call
+
+
+def test_load_voters_are_frozen_eval_copies_and_the_live_network_is_untouched(tmp_path):
+    agent = _agent()
+    models = _models(tmp_path, agent, [280, 290])
+    q = agent.networks["q_eval"]
+    q.train()
+    flags = [p.requires_grad for p in q.parameters()]
+    assert q.training and all(flags)
+    voters, _ = load_voters(agent, str(models / "Episode_290"), [280, 290])
+    for v in voters:
+        assert v.training is False
+        assert not any(p.requires_grad for p in v.parameters())
+    assert q.training is True
+    assert [p.requires_grad for p in q.parameters()] == flags
+
+
+@pytest.mark.parametrize("broken", ["eval", "requires_grad_"])
+def test_load_voters_raises_if_a_voter_stays_trainable(tmp_path, monkeypatch, broken):
+    agent = _agent()
+    models = _models(tmp_path, agent, [280, 290])
+    monkeypatch.setattr(type(agent.networks["q_eval"]), broken, lambda self, *a: self)
+    with pytest.raises(RuntimeError, match="training mode or trainable"):
+        load_voters(agent, str(models / "Episode_290"), [280, 290])

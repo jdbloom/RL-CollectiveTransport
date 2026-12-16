@@ -61,6 +61,10 @@ def load_voters(model, model_file_path: str, nums):
     for k, prefix in zip(nums, prefixes):
         net = copy.deepcopy(q_eval)
         net.load_checkpoint(prefix)
+        net.eval()
+        net.requires_grad_(False)
+        if net.training or any(p.requires_grad for p in net.parameters()):
+            raise RuntimeError(f"{KEY}: voter Episode_{k} is in training mode or trainable")
         voters.append(net)
         digests[k] = checkpoint_digest({q_eval.name: net.state_dict()})
     by_digest = {}

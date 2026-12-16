@@ -1160,3 +1160,72 @@ def test_report_records_vote_setting(tmp_path):
     assert "vote_model_nums" not in report(evals, [], n_boot=50, design=False)
     _mark_vote(evals, [0])
     assert report(evals, [], n_boot=50, design=False)["vote_model_nums"] == VOTE_NUMS
+
+
+def _vote_failures(tmp_path):
+    import traceback as tb
+    from src.vote_checkpoints import check_vote_config, load_voters, vote_model_nums
+    cfg = {"LEARNING_SCHEME": "DDQN", "MODEL_NUM": 50}
+    calls = [
+        lambda: vote_model_nums({"TEST_VOTE_MODEL_NUMS": [50]}),
+        lambda: vote_model_nums({"TEST_VOTE_MODEL_NUMS": [50, 50]}),
+        lambda: vote_model_nums({"TEST_VOTE_MODEL_NUMS": "40,50"}),
+        lambda: check_vote_config([40, 50], cfg, False, False, False),
+        lambda: check_vote_config([40, 50], {**cfg, "LEARNING_SCHEME": "TD3"}, True, False, False),
+        lambda: check_vote_config([40, 50], cfg, True, True, False),
+        lambda: check_vote_config([40, 50], cfg, True, False, True),
+        lambda: check_vote_config([40, 50], {**cfg, "BATCHED_ACTOR_FORWARD": True}, True, False,
+                                  False),
+        lambda: check_vote_config([40, 60], cfg, True, False, False),
+    ]
+    from tests.test_vote_checkpoints import _agent, _config, _models
+    agent = _agent()
+    same = _models(tmp_path / "same", agent, [40, 50], same=(40, 50))
+    distinct = _models(tmp_path / "distinct", _agent(), [40, 50])
+    noisy = _agent(_config(EVAL_EPSILON=0.1))
+    calls += [
+        lambda: load_voters(agent, str(same / "Episode_50"), [30, 50]),
+        lambda: load_voters(agent, str(same / "Episode_50"), [40, 50]),
+        lambda: load_voters(agent, str(distinct / "Episode_50"), [40, 50]),
+        lambda: load_voters(noisy, str(distinct / "Episode_50"), [40, 50]),
+    ]
+    out = []
+    for call in calls:
+        with pytest.raises(Exception) as info:
+            call()
+        out.append("".join(tb.format_exception_only(info.value)))
+    assert len(set(out)) == len(out)
+    return out
+
+
+def test_eval_vote_aborts_once_on_every_vote_failure_message_from_main(tmp_path, monkeypatch):
+    models = _vote_models(tmp_path)
+    for n, message in enumerate(_vote_failures(tmp_path)):
+        calls = []
+
+        def failing(*args, message=message):
+            calls.append(args)
+            raise RuntimeError("Main.py exited 1:\nINFO stuff\nTraceback (most recent call "
+                               "last):\n  File Main.py\n" + message)
+        monkeypatch.setattr(head_skill, "launch", failing)
+        with pytest.raises(RuntimeError, match="TEST_VOTE_MODEL_NUMS"):
+            evaluate(tmp_path / f"e{n}", BASE, seed=2000, model_dir=models, model_num=50,
+                     n_episodes=3, episode_time=None, vote_model_nums=VOTE_NUMS)
+        assert len(calls) == 1, message
+
+
+def test_eval_vote_ordinary_crash_is_recorded_like_a_non_vote_eval(tmp_path, monkeypatch):
+    models = _vote_models(tmp_path)
+    crash = RuntimeError("Main.py exited 1:\n" + _vote_log(models)
+                         + "Traceback (most recent call last):\n  File Main.py\n"
+                         "zmq.error.Again: Resource temporarily unavailable\n")
+
+    def failing(*args):
+        raise crash
+    monkeypatch.setattr(head_skill, "launch", failing)
+    voted = _vote_eval(tmp_path / "v", models, None, n_episodes=3)
+    plain = evaluate(tmp_path / "p" / "e", BASE, seed=2000, model_dir=models, model_num=50,
+                     n_episodes=3, episode_time=None)
+    assert voted["n_crashed"] == plain["n_crashed"] == 3
+    assert voted["errors"] == plain["errors"]
+    assert "TEST_VOTE_MODEL_NUMS ENGAGED" in voted["errors"][0]["error"]

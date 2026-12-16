@@ -57,6 +57,8 @@ ACT_NOISE_STD = (0.08, 0.12)
 VOTE_ENGAGED = re.compile(r"TEST_VOTE_MODEL_NUMS ENGAGED nums=\[([^\]]*)\] head=(\d+) "
                           r"digests=(\S+)")
 VOTE_ACTOR = "DDQN"
+VOTE_FAILURE = re.compile(r"^(ValueError|FileNotFoundError|RuntimeError): "
+                          r"TEST_VOTE_MODEL_NUMS(?! ENGAGED)[ :]", re.MULTILINE)
 LEARN_STEPS = re.compile(r"^Agent \d+ reward \S+ epsilon:\S+ steps: (\d+)$", re.MULTILINE)
 POOL_META = ("arm", "episode_time", "config")
 DIFFS = ("head_minus_const", "head_minus_persist")
@@ -435,7 +437,7 @@ def evaluate(out: Path, base: dict, seed: int, model_dir: Path, model_num: int,
         except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
             if act_as_train and "TEST_ACT_AS_TRAIN" in str(exc):
                 raise
-            if votes is not None and VOTE_KEY in str(exc):
+            if votes is not None and VOTE_FAILURE.search(str(exc)):
                 raise
             errors.append({"episode": k, "seed": eval_seed(seed, k),
                            "error": "".join(traceback.format_exception_only(exc))[-2000:]})
