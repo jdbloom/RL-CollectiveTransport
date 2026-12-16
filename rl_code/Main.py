@@ -22,6 +22,8 @@ from src.act_as_train import (act_as_train_enabled, acting_test_flag, reject_unh
                               train_end_epsilon, train_h5_path)
 from src.vote_checkpoints import (check_vote_config, choose_voted, engaged_line, load_voters,
                                   vote_model_nums)
+from src.actor_weight_avg import (ActorWeightAverage, avg_decays, avg_tag, load_avg_actor,
+                                  tag_engaged_line)
 
 #from python_code.comms_viz import viz
 
@@ -110,6 +112,8 @@ act_test_mode = acting_test_flag(test_mode, _act_as_train)
 _vote_nums = vote_model_nums(config)
 if _vote_nums is not None:
     check_vote_config(_vote_nums, config, args.test, args.independent_learning, _act_as_train)
+_avg_decays = avg_decays(config, args.test, args.independent_learning)
+_avg_tag = avg_tag(config, args.test, args.independent_learning, _act_as_train, _vote_nums)
 #
 # Initialize zmq
 #
@@ -350,6 +354,13 @@ _vote_voters = None
 if _vote_nums is not None:
     _vote_voters, _vote_digests = load_voters(model, model_file_path, _vote_nums)
     log.info("%s", engaged_line(_vote_nums, config['MODEL_NUM'], _vote_digests))
+_actor_avg = None
+if _avg_decays is not None:
+    _actor_avg = ActorWeightAverage(model.networks['q_eval'], _avg_decays)
+    log.info("%s", _actor_avg.engaged_line())
+if _avg_tag is not None:
+    _avg_digest, _avg_raw_digest = load_avg_actor(model, model_file_path, _avg_tag)
+    log.info("%s", tag_engaged_line(_avg_tag, _avg_digest, _avg_raw_digest))
 if _arm_slot is None:
     log.info("GSP DISENGAGED arm=%s actor_input_width=%d", _arm, num_obs)
 else:
@@ -2577,7 +2588,11 @@ try:
                                     if e2e_diag is not None:
                                         hdf5_writer.record_e2e_diagnostics(e2e_diag)
                             else:
+                                _avg_step = model.networks['learn_step_counter']
                                 loss = model.learn()
+                                if _actor_avg is not None:
+                                    _actor_avg.after_learn(model.networks['q_eval'], _avg_step,
+                                                           model.networks['learn_step_counter'])
                                 if _trace is not None:
                                     _trace_record_learn()
                                 if isinstance(loss, tuple):
@@ -2983,6 +2998,13 @@ try:
                                         models[i].save_model(path)
                                 else:
                                     model.save_model(path)
+                                    if _actor_avg is not None:
+                                        _avg_files = _actor_avg.save(
+                                            path, model.networks['q_eval'].name)
+                                        _actor_avg.write_h5(hdf5_path)
+                                        log.info("ACTOR_WEIGHT_AVG saved episode=%d updates=%d "
+                                                 "files=%s", ep_counter, _actor_avg.updates,
+                                                 _avg_files)
                             if not args.no_print:
                                 print('reward last 10 eps:%.2f'%exp_mean_rewards[-1],'\n')
 
