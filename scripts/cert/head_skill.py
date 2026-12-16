@@ -21,6 +21,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "rl_code"))
 from scripts.cert.launch import launch  # noqa: E402
 from scripts.cert.probe_dataset import OBS_DIM, dump_strict_json, gsp_label  # noqa: E402
 from src.act_as_train import train_end_epsilon, train_h5_path  # noqa: E402
+from src.actor_weight_avg import (  # noqa: E402
+    AVG_INFIX, KEY as AVG_KEY, TEST_KEY as AVG_TEST_KEY, check_decays, check_tag)
 from src.actor_layout import actor_input_layout  # noqa: E402
 from src.instrument_trace import checkpoint_digest  # noqa: E402
 from src.vote_checkpoints import KEY as VOTE_KEY, vote_model_nums  # noqa: E402
@@ -59,6 +61,10 @@ VOTE_ENGAGED = re.compile(r"TEST_VOTE_MODEL_NUMS ENGAGED nums=\[([^\]]*)\] head=
 VOTE_ACTOR = "DDQN"
 VOTE_FAILURE = re.compile(r"^(ValueError|FileNotFoundError|RuntimeError): "
                           r"TEST_VOTE_MODEL_NUMS(?! ENGAGED)[ :]", re.MULTILINE)
+AVG_ENGAGED = re.compile(r"TEST_ACTOR_AVG_TAG ENGAGED tag=(\S+) digest=(\S+) raw_digest=(\S+)")
+AVG_FAILURE = re.compile(r"^(ValueError|FileNotFoundError|RuntimeError): "
+                         r"TEST_ACTOR_AVG_TAG(?! ENGAGED)[ :]", re.MULTILINE)
+AVG_DECAYS_ENGAGED = re.compile(r"ACTOR_WEIGHT_AVG_DECAYS ENGAGED decays=\[([^\]]*)\]")
 LEARN_STEPS = re.compile(r"^Agent \d+ reward \S+ epsilon:\S+ steps: (\d+)$", re.MULTILINE)
 POOL_META = ("arm", "episode_time", "config")
 DIFFS = ("head_minus_const", "head_minus_persist")
@@ -73,12 +79,17 @@ def eval_seed(train_seed: int, k: int) -> int:
 
 
 def _config(base: dict, episode_time: int | None, trace: bool, offset: int,
-            act_as_train: bool = False, vote_nums=None) -> dict:
+            act_as_train: bool = False, vote_nums=None, avg_decays=None,
+            avg_tag=None) -> dict:
     config = {**base, "GSP_LEARNING_FREQUENCY": offset, "INSTRUMENT_TRACE": trace}
     if act_as_train:
         config["TEST_ACT_AS_TRAIN"] = True
     if vote_nums is not None:
         config[VOTE_KEY] = list(vote_nums)
+    if avg_decays is not None:
+        config[AVG_KEY] = list(avg_decays)
+    if avg_tag is not None:
+        config[AVG_TEST_KEY] = avg_tag
     if episode_time is not None:
         config["EPISODE_TIME"] = episode_time
     arm, _ = actor_input_layout(config, OBS_DIM, 1)
@@ -323,8 +334,8 @@ def verdict12_secondary(final: dict, design: bool = True, offset: int = OFFSET) 
 
 
 def train(out: Path, base: dict, seed: int, episodes: int, episode_time: int | None,
-          offset: int = OFFSET) -> dict:
-    config = _config(base, episode_time, False, offset)
+          offset: int = OFFSET, actor_avg_decays=None) -> dict:
+    config = _config(base, episode_time, False, offset, avg_decays=actor_avg_decays)
     start = time.monotonic()
     run = launch(out, config, episodes, seed, False, None, None, None, None,
                  episodes * TIMEOUT_PER_EPISODE_S)
@@ -338,13 +349,21 @@ def train(out: Path, base: dict, seed: int, episodes: int, episode_time: int | N
     printed = LEARN_STEPS.findall(run.log_text)
     if not printed:
         raise RuntimeError(f"{run.run_dir}: Main printed no learn step counter")
+    if actor_avg_decays is not None:
+        logged = [[float(x) for x in m.split(",")]
+                  for m in AVG_DECAYS_ENGAGED.findall(run.log_text)]
+        if logged != [list(actor_avg_decays)]:
+            raise RuntimeError(f"{run.run_dir}: ACTOR_WEIGHT_AVG_DECAYS ENGAGED lines {logged} != "
+                               f"[{list(actor_avg_decays)}]")
     per_ep = [u["updates"] for u in updates]
     return {"run_dir": run.run_dir.name, "seed": seed, "episodes": episodes,
             "episode_time": int(config["EPISODE_TIME"]), "offset": offset,
             "actor_learn_steps": int(printed[-1]), "head_updates": updates,
             "head_updates_total": sum(per_ep),
             "head_updates_per_episode_mean": float(np.mean(per_ep)),
-            "seconds": seconds, "seconds_per_episode": seconds / episodes}
+            "seconds": seconds, "seconds_per_episode": seconds / episodes,
+            **({"actor_avg_decays": list(actor_avg_decays)}
+               if actor_avg_decays is not None else {})}
 
 
 def _train_seed(model_dir: Path) -> int:
@@ -357,18 +376,22 @@ def _train_seed(model_dir: Path) -> int:
     return int(meta["SEED"])
 
 
-def checkpoint_digests(model_dir: Path, model_num: int):
+def checkpoint_digests(model_dir: Path, model_num: int, avg_tag=None):
+    """Digest of the networks Main acts with: the raw checkpoint files, with the actor replaced
+    by its averaged copy when avg_tag is given. Averaged files are never part of a checkpoint."""
     prefix = f"Episode_{model_num}_"
     files = sorted(p for p in Path(model_dir).glob(prefix + "*")
-                   if not p.name.endswith(STATS_SUFFIX))
+                   if not p.name.endswith(STATS_SUFFIX) and AVG_INFIX not in p.name)
     if not files:
         raise ValueError(f"no checkpoint {prefix}* in {model_dir}")
     heads = [p for p in files if p.name[len(prefix):].startswith(HEAD_PREFIX)]
     if len(heads) != 1:
         raise ValueError(f"expected one GSP head file {prefix}{HEAD_PREFIX}* in {model_dir}, "
                          f"got {[p.name for p in heads]}")
-    full = checkpoint_digest({p.name[len(prefix):]: torch.load(p, map_location="cpu")
-                              for p in files})
+    sds = {p.name[len(prefix):]: torch.load(p, map_location="cpu") for p in files}
+    if avg_tag is not None:
+        sds[VOTE_ACTOR] = torch.load(_avg_path(model_dir, model_num, avg_tag), map_location="cpu")
+    full = checkpoint_digest(sds)
     head = checkpoint_digest({"actor": torch.load(heads[0], map_location="cpu")})
     return full, head
 
@@ -397,6 +420,22 @@ def vote_digests(model_dir: Path, nums, model_num: int) -> dict:
     return digests
 
 
+def _avg_path(model_dir: Path, model_num: int, tag: str) -> Path:
+    return Path(model_dir) / f"Episode_{model_num}_{VOTE_ACTOR}{AVG_INFIX}{tag}"
+
+
+def avg_digests(model_dir: Path, model_num: int, tag: str):
+    raw_path = Path(model_dir) / f"Episode_{model_num}_{VOTE_ACTOR}"
+    path = _avg_path(model_dir, model_num, tag)
+    if not path.is_file():
+        raise ValueError(f"no averaged actor checkpoint {path}")
+    avg = checkpoint_digest({VOTE_ACTOR: torch.load(path, map_location="cpu")})
+    raw = checkpoint_digest({VOTE_ACTOR: torch.load(raw_path, map_location="cpu")})
+    if avg == raw:
+        raise ValueError(f"{path} has the same weights as the raw checkpoint {raw_path}")
+    return avg, raw
+
+
 def episode_success(h5_path) -> bool:
     """Main's per-episode h5 attr `success` (any step with reached_goal), counted as a failure
     when the obstacle-contact rule logically terminated the episode (contact_terminated)."""
@@ -413,14 +452,20 @@ def episode_success(h5_path) -> bool:
 def evaluate(out: Path, base: dict, seed: int, model_dir: Path, model_num: int,
              n_episodes: int, episode_time: int | None, offset: int = OFFSET,
              act_as_train: bool = False, first_episode_index: int = 0,
-             vote_model_nums=None) -> dict:
+             vote_model_nums=None, actor_avg_tag=None) -> dict:
     if act_as_train and vote_model_nums is not None:
         raise ValueError("vote_model_nums cannot be combined with act_as_train")
-    config = _config(base, episode_time, True, offset, act_as_train, vote_model_nums)
+    if actor_avg_tag is not None and (act_as_train or vote_model_nums is not None):
+        raise ValueError("actor_avg_tag cannot be combined with act_as_train or vote_model_nums")
+    config = _config(base, episode_time, True, offset, act_as_train, vote_model_nums,
+                     avg_tag=actor_avg_tag)
     train_seed = _train_seed(model_dir)
     if train_seed != seed:
         raise ValueError(f"{model_dir}: train seed {train_seed} != --seed {seed}")
-    full, head = checkpoint_digests(model_dir, model_num)
+    avgs = None
+    if actor_avg_tag is not None:
+        avgs = avg_digests(model_dir, model_num, actor_avg_tag)
+    full, head = checkpoint_digests(model_dir, model_num, actor_avg_tag)
     if act_as_train:
         train_end_epsilon(train_h5_path(str(Path(model_dir) / f"Episode_{model_num}")),
                           model_num, ACT_EPSILON)
@@ -439,6 +484,8 @@ def evaluate(out: Path, base: dict, seed: int, model_dir: Path, model_num: int,
                 raise
             if votes is not None and VOTE_FAILURE.search(str(exc)):
                 raise
+            if avgs is not None and AVG_FAILURE.search(str(exc)):
+                raise
             errors.append({"episode": k, "seed": eval_seed(seed, k),
                            "error": "".join(traceback.format_exception_only(exc))[-2000:]})
             print(f"EVAL CRASHED episode={k} seed={eval_seed(seed, k)}: {exc}"[:500],
@@ -454,6 +501,8 @@ def evaluate(out: Path, base: dict, seed: int, model_dir: Path, model_num: int,
             n_rows += run.trace["actor_action"].size
             n_disagree += int(np.sum(run.trace["actor_action"] != run.trace["actor_greedy"]))
             top_sum += int(np.sum(run.trace["vote_top_count"]))
+        if avgs is not None:
+            _check_avg_engaged(run, actor_avg_tag, *avgs)
         success.append(episode_success(run.h5_path))
         seconds.append(time.monotonic() - start)
         trace_dirs.append(str((run.run_dir / "trace").relative_to(out)))
@@ -471,6 +520,8 @@ def evaluate(out: Path, base: dict, seed: int, model_dir: Path, model_num: int,
                 "vote_disagree_frac": n_disagree / n_rows if n_rows else None,
                 "vote_top_count_mean": top_sum / n_rows if n_rows else None}
                if votes is not None else {}),
+            **({"actor_avg_tag": actor_avg_tag, "actor_avg_digest": avgs[0],
+                "actor_avg_raw_digest": avgs[1]} if avgs is not None else {}),
             **({"first_episode_index": first_episode_index} if first_episode_index else {})}
 
 
@@ -500,6 +551,19 @@ def _check_vote_engaged(run, nums, model_num: int, digests: dict):
                                "checkpoint files")
     if "vote_top_count" not in run.trace:
         raise RuntimeError(f"{run.run_dir}: vote run trace has no vote_top_count")
+
+
+def _check_avg_engaged(run, tag: str, avg: str, raw: str):
+    found = AVG_ENGAGED.findall(run.log_text)
+    if not found:
+        raise RuntimeError(f"{run.run_dir}: no 'TEST_ACTOR_AVG_TAG ENGAGED' line in the run log")
+    for got_tag, got_avg, got_raw in found:
+        if got_tag != tag:
+            raise RuntimeError(f"{run.run_dir}: ENGAGED tag {got_tag} != {tag}")
+        if got_avg != avg:
+            raise RuntimeError(f"{run.run_dir}: ENGAGED digest {got_avg} != averaged file {avg}")
+        if got_raw != raw:
+            raise RuntimeError(f"{run.run_dir}: ENGAGED raw_digest {got_raw} != raw file {raw}")
 
 
 def _check_design(summaries, trains):
@@ -573,6 +637,10 @@ def report(eval_dirs, train_dirs, n_boot: int, design: bool = True,
     if len(vote_values) != 1:
         raise ValueError(f"eval summaries mix vote_model_nums settings: {sorted(vote_values)}")
     vote_nums = json.loads(vote_values.pop())
+    avg_values = {json.dumps(s.get("actor_avg_tag")) for _, s in summaries}
+    if len(avg_values) != 1:
+        raise ValueError(f"eval summaries mix actor_avg_tag settings: {sorted(avg_values)}")
+    avg_tag = json.loads(avg_values.pop())
     if design:
         _check_design(summaries, trains)
     episode_time = int(summaries[0][1]["episode_time"])
@@ -595,6 +663,7 @@ def report(eval_dirs, train_dirs, n_boot: int, design: bool = True,
             "arm": ARM, "offset": offset, "final_point": FINAL_POINT,
             **({"act_as_train": True} if act_as_train else {}),
             **({"vote_model_nums": vote_nums} if vote_nums is not None else {}),
+            **({"actor_avg_tag": avg_tag} if avg_tag is not None else {}),
             **{f: summaries[0][1][f] for f in POOL_META},
             "curves": curves,
             "primary": verdict12(final, design),
@@ -627,6 +696,20 @@ def _vote_nums(text: str):
         raise argparse.ArgumentTypeError(str(exc))
 
 
+def _avg_decays(text: str):
+    try:
+        return check_decays([float(x) for x in text.split(",")])
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc))
+
+
+def _avg_tag(text: str):
+    try:
+        return check_tag(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc))
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -643,6 +726,8 @@ def main(argv=None):
     sub.choices["eval"].add_argument("--act-as-train", action="store_true")
     sub.choices["eval"].add_argument("--first-episode-index", type=_first_index, default=0)
     sub.choices["eval"].add_argument("--vote-model-nums", type=_vote_nums, default=None)
+    sub.choices["eval"].add_argument("--actor-avg-tag", type=_avg_tag, default=None)
+    sub.choices["train"].add_argument("--actor-avg-decays", type=_avg_decays, default=None)
     rp = sub.add_parser("report")
     rp.add_argument("--eval", nargs="+", required=True)
     rp.add_argument("--train", nargs="*", default=[])
@@ -667,12 +752,13 @@ def main(argv=None):
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     if a.cmd == "train":
-        result = train(out, base, a.seed, a.episodes, a.episode_time, offset=a.offset)
+        result = train(out, base, a.seed, a.episodes, a.episode_time, offset=a.offset,
+                       actor_avg_decays=a.actor_avg_decays)
     else:
         result = evaluate(out, base, a.seed, Path(a.model_dir), a.model_num, a.episodes,
                           a.episode_time, offset=a.offset, act_as_train=a.act_as_train,
                           first_episode_index=a.first_episode_index,
-                          vote_model_nums=a.vote_model_nums)
+                          vote_model_nums=a.vote_model_nums, actor_avg_tag=a.actor_avg_tag)
     result["config"] = str(a.config)
     dump_strict_json(result, out / f"{a.cmd}.json")
 
