@@ -20,6 +20,8 @@ from src.gsp_offset import EpisodeOffsetMeter, gsp_learning_offset
 from src.gsp_bans import reject_banned_gsp_config
 from src.act_as_train import (act_as_train_enabled, acting_test_flag, reject_unhandled,
                               train_end_epsilon, train_h5_path)
+from src.vote_checkpoints import (check_vote_config, choose_voted, engaged_line, load_voters,
+                                  vote_model_nums)
 
 #from python_code.comms_viz import viz
 
@@ -105,6 +107,9 @@ test_mode = args.test
 train_mode = not test_mode
 _act_as_train = act_as_train_enabled(config, args.test)
 act_test_mode = acting_test_flag(test_mode, _act_as_train)
+_vote_nums = vote_model_nums(config)
+if _vote_nums is not None:
+    check_vote_config(_vote_nums, config, args.test, args.independent_learning, _act_as_train)
 #
 # Initialize zmq
 #
@@ -341,6 +346,10 @@ if _act_as_train:
     log.info("TEST_ACT_AS_TRAIN ENGAGED actor=%s epsilon=%r (EPS_MIN floor) "
              "gsp_noise_std=%r gsp_clamp=%r", model.networks['learning_scheme'],
              model.epsilon, _act_gsp_noise, model.min_max_action)
+_vote_voters = None
+if _vote_nums is not None:
+    _vote_voters, _vote_digests = load_voters(model, model_file_path, _vote_nums)
+    log.info("%s", engaged_line(_vote_nums, config['MODEL_NUM'], _vote_digests))
 if _arm_slot is None:
     log.info("GSP DISENGAGED arm=%s actor_input_width=%d", _arm, num_obs)
 else:
@@ -661,7 +670,7 @@ if _instrument_trace:
                          "length) or INSTRUMENT_TRACE_MAX_STEPS in agent_config.yml")
     _trace_max_steps = int(_trace_max_steps)
     _trace_path = os.path.join(recording_path, 'trace')
-    _trace = TraceWriter(_trace_path, _trace_max_steps)
+    _trace = TraceWriter(_trace_path, _trace_max_steps, vote=_vote_voters is not None)
     log.info("INSTRUMENT_TRACE ENGAGED path=%s max_steps=%d", _trace_path, _trace_max_steps)
 else:
     log.info("INSTRUMENT_TRACE: off")
@@ -1272,6 +1281,7 @@ try:
                     actions_to_take = []
                     time_steps += 1
                     robot_failures = []
+                    _vote_top = [None] * Utility.params['num_robots']
 
                     # #53-B: one stacked forward for all robots when the
                     # batched gate is on and no robot is failed this step
@@ -1340,6 +1350,9 @@ try:
                             # Choose an action
                             if args.independent_learning:
                                 action, action_num = models[i].choose_agent_action(agent_states[i], failures[i], act_test_mode)
+                            elif _vote_voters is not None:
+                                action, action_num, _vote_top[i] = choose_voted(
+                                    model, _vote_voters, agent_states[i], failures[i])
                             else:
                                 action, action_num = model.choose_agent_action(agent_states[i], failures[i], act_test_mode)
                             actions_to_take.append(action)
@@ -1368,7 +1381,8 @@ try:
                                     agent_states[i], model.networks),
                                 feature_stats=_trace_stats,
                                 gsp_head_input=None if _trace_head_input is None
-                                else _trace_head_input[i])
+                                else _trace_head_input[i],
+                                vote_top_count=_vote_top[i])
 
                     old_failures = failures[:]
                     # Take Step
