@@ -637,9 +637,11 @@ validate_prediction_source(
     _gsp_pred_source, bool(config.get('GSP')),
     1 if _gsp_output_size is None else int(_gsp_output_size),
     e2e=bool(config.get('GSP_E2E_ENABLED')),
-    jepa=bool(config.get('GSP_JEPA_ENABLED', False)), actcond=_actcond)
-if engaged_line(_gsp_pred_source) is not None:
-    log.info("%s", engaged_line(_gsp_pred_source))
+    jepa=bool(config.get('GSP_JEPA_ENABLED', False)), actcond=_actcond,
+    config=config)
+_gsp_pred_source_line = engaged_line(_gsp_pred_source)
+if _gsp_pred_source_line is not None:
+    log.info("%s", _gsp_pred_source_line)
 # [ACTCOND] one-iteration delayed main-replay store (review FIX 2). Baseline
 # arms store next_state == the exact state acted on at t+1 (fresh splice).
 # The actcond act site re-chooses the splice row at t+1, so the immediately
@@ -1021,10 +1023,6 @@ try:
                 _gsp_K = int(config.get('GSP_ENCODER_DIM', 32)) if config.get('GSP') else 1
             else:
                 _gsp_K = getattr(_model_for_gsp_k, 'gsp_network_output', 1) if config.get('GSP') else 1
-            validate_prediction_source(
-                _gsp_pred_source, bool(config.get('GSP')), _gsp_K,
-                e2e=bool(config.get('GSP_E2E_ENABLED')),
-                jepa=bool(config.get('GSP_JEPA_ENABLED', False)), actcond=_actcond)
             next_heading_gsp = np.zeros((Utility.params['num_robots'], _gsp_K))
             old_heading_gsp = np.zeros((Utility.params['num_robots'], _gsp_K))
             _raw_heading_gsp = np.zeros((Utility.params['num_robots'], _gsp_K))

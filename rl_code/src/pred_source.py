@@ -23,7 +23,7 @@ def resolve_prediction_source(config) -> str:
 
 
 def validate_prediction_source(source, gsp_enabled, k, e2e=False, jepa=False,
-                               actcond=False) -> None:
+                               actcond=False, config=None) -> None:
     if source != "previous_label":
         return
     if not gsp_enabled:
@@ -34,12 +34,32 @@ def validate_prediction_source(source, gsp_enabled, k, e2e=False, jepa=False,
         raise ValueError(
             f"{KEY}=previous_label is incompatible with GSP_E2E_ENABLED, "
             "GSP_JEPA_ENABLED and GSP_ACTION_CONDITIONED.")
+    cfg = {} if config is None else config
+
+    def _get(key, default):
+        value = cfg.get(key)
+        return default if value is None else value
+
+    target = _get("GSP_PREDICTION_TARGET", "delta_theta")
+    kind = _get("GSP_OUTPUT_KIND", "delta_theta_1d")
+    if target != "delta_theta" or kind != "delta_theta_1d":
+        raise ValueError(
+            f"{KEY}=previous_label is only defined for the delta_theta scalar head; got "
+            f"GSP_PREDICTION_TARGET={target!r}, GSP_OUTPUT_KIND={kind!r}.")
+    if _get("GSP_TARGET_SWITCH_TO", "") != "" and int(_get("GSP_TARGET_SWITCH_AT_EP", 0)) > 0:
+        raise ValueError(
+            f"{KEY}=previous_label is incompatible with a mid-run GSP target switch "
+            "(GSP_TARGET_SWITCH_TO / GSP_TARGET_SWITCH_AT_EP).")
+    if bool(_get("GSP_ZERO_OUT_SIGNAL", False)):
+        raise ValueError(
+            f"{KEY}=previous_label is incompatible with GSP_ZERO_OUT_SIGNAL "
+            "(the actor's GSP slot is forced to zeros).")
 
 
 def engaged_line(source):
     if source != "previous_label":
         return None
-    return f"{KEY} = previous_label (ENGAGED: actor column 31 is the previous realised label)"
+    return f"{KEY} = previous_label (ENGAGED: the actor's GSP column is the previous realised label)"
 
 
 def apply_prediction_source(source, preds, label):

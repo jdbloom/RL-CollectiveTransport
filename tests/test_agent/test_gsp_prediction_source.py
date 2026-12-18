@@ -57,7 +57,7 @@ def test_head_source_never_raises_even_without_head():
 def test_engaged_line_text():
     assert engaged_line("previous_label") == (
         "GSP_PREDICTION_SOURCE = previous_label "
-        "(ENGAGED: actor column 31 is the previous realised label)")
+        "(ENGAGED: the actor's GSP column is the previous realised label)")
     assert engaged_line("head") is None
 
 
@@ -130,3 +130,34 @@ def test_cert_persist_config_differs_from_det_by_one_key():
     assert persist.pop("GSP_PREDICTION_SOURCE") == "previous_label"
     assert "GSP_PREDICTION_SOURCE" not in det
     assert persist == det
+
+
+def _ok_args(**cfg):
+    return dict(gsp_enabled=True, k=1, config=cfg)
+
+
+@pytest.mark.parametrize("cfg", [
+    {"GSP_PREDICTION_TARGET": "delta_theta_traj"},
+    {"GSP_OUTPUT_KIND": "cyl_kinematics_3d"},
+    {"GSP_TARGET_SWITCH_TO": "future_prox", "GSP_TARGET_SWITCH_AT_EP": 5},
+    {"GSP_ZERO_OUT_SIGNAL": True},
+])
+def test_previous_label_rejects_non_delta_theta_switch_and_zero_out(cfg):
+    with pytest.raises(ValueError, match="GSP_PREDICTION_SOURCE"):
+        validate_prediction_source("previous_label", **_ok_args(**cfg))
+
+
+def test_explicit_delta_theta_values_and_absent_switch_pass():
+    validate_prediction_source("previous_label", **_ok_args(
+        GSP_PREDICTION_TARGET="delta_theta", GSP_OUTPUT_KIND="delta_theta_1d",
+        GSP_TARGET_SWITCH_TO=None, GSP_TARGET_SWITCH_AT_EP=None,
+        GSP_ZERO_OUT_SIGNAL=False))
+
+
+def test_cert_persist_config_passes_validation():
+    persist = yaml.safe_load((CERT / "base_gate_full_obs_persist.yml").read_text())
+    validate_prediction_source(
+        resolve_prediction_source(persist), bool(persist.get("GSP")),
+        int(persist["GSP_OUTPUT_SIZE"]), e2e=bool(persist.get("GSP_E2E_ENABLED")),
+        jepa=bool(persist.get("GSP_JEPA_ENABLED", False)),
+        actcond=bool(persist.get("GSP_ACTION_CONDITIONED", False)), config=persist)
