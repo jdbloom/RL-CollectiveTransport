@@ -56,7 +56,7 @@ def validate_prediction_source(source, gsp_enabled, k, e2e=False, jepa=False,
             "(the actor's GSP slot is forced to zeros).")
 
 
-def engaged_line(source):
+def prediction_source_engaged_line(source):
     if source != "previous_label":
         return None
     return f"{KEY} = previous_label (ENGAGED: the actor's GSP column is the previous realised label)"
