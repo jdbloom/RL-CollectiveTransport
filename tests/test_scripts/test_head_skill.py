@@ -1578,7 +1578,8 @@ def _ablated_kw(th, mode, mode_of=None, shift=0.5):
     empty = f"{mode}_empty" if mode in ("time_shuffle", "frozen_mean") else mode
     return {"mode_of": mode_of or (lambda s, i: empty if s <= 2 else mode),
             "used_of": (lambda s, i: 0.0) if mode == "zero"
-            else (lambda s, i: _exact(th)(s, i) + shift)}
+            else (lambda s, i: 0.0 if s <= 2 and empty != mode
+                  else _exact(th)(s, i) + shift)}
 
 
 def _ablate_eval(tmp_path, monkeypatch, mode, log=None, calls=None, n_episodes=2,
@@ -1696,14 +1697,84 @@ def test_ablate_empty_history_rows_only_on_first_two_steps_of_history_modes(tmp_
     for mode in ("time_shuffle", "frozen_mean"):
         _ablate_eval(tmp_path / mode, monkeypatch, mode, n_episodes=1,
                      mode_of=lambda s, i, m=mode: m if s > 2 else f"{m}_empty")
-        _ablate_eval(tmp_path / (mode + "1"), monkeypatch, mode, n_episodes=1,
-                     mode_of=lambda s, i, m=mode: m if s > 1 else f"{m}_empty")
         with pytest.raises(ValueError, match="at act step 3"):
             _ablate_eval(tmp_path / (mode + "x"), monkeypatch, mode, n_episodes=1,
                          mode_of=lambda s, i, m=mode: m if s > 3 else f"{m}_empty")
+        with pytest.raises(ValueError, match="not labelled"):
+            _ablate_eval(tmp_path / (mode + "1"), monkeypatch, mode, n_episodes=1,
+                         mode_of=lambda s, i, m=mode: m if s > 1 else f"{m}_empty")
     with pytest.raises(ValueError, match="'swap_empty' at act step 1"):
         _ablate_eval(tmp_path / "swap", monkeypatch, "swap",
                      mode_of=lambda s, i: "swap_empty" if s == 1 else "swap")
+
+
+def _raw_trace(mode, steps, mode_of, used_of, pred_of=lambda s: 0.3):
+    n = len(steps)
+    return {"step": np.array(steps), "ablation_mode": np.array([mode_of(s) for s in steps]),
+            "gsp_pred": np.array([[np.nan if s == 1 else pred_of(s)] for s in steps]),
+            "gsp_used": np.array([[used_of(s)] for s in steps])}
+
+
+def _hist_trace(mode="frozen_mean", steps=range(1, 8), used_of=None, mode_of=None, pred_of=None):
+    kw = {} if pred_of is None else {"pred_of": pred_of}
+    return _raw_trace(mode, list(steps),
+                      mode_of or (lambda s: f"{mode}_empty" if s <= 2 else mode),
+                      used_of or (lambda s: 0.0 if s <= 2 else 0.9), **kw)
+
+
+def test_history_mode_difference_must_hold_on_plain_rows_not_the_empty_row():
+    assert head_skill._check_ablated_trace(_hist_trace(), "t", "frozen_mean") == (5, 5)
+    with pytest.raises(ValueError, match="left the consumed prediction equal"):
+        head_skill._check_ablated_trace(
+            _hist_trace(used_of=lambda s: 0.0 if s <= 2 else 0.3), "t", "frozen_mean")
+
+
+def test_history_mode_empty_window_rows_must_be_labelled_and_exactly_zero():
+    with pytest.raises(ValueError, match="not exactly 0 in the empty-history window"):
+        head_skill._check_ablated_trace(
+            _hist_trace("time_shuffle", used_of=lambda s: 0.1 if s == 2 else 0.9), "t",
+            "time_shuffle")
+    with pytest.raises(ValueError, match="not labelled 'time_shuffle_empty'"):
+        head_skill._check_ablated_trace(
+            _hist_trace("time_shuffle", mode_of=lambda s: "time_shuffle_empty" if s == 1
+                        else "time_shuffle"), "t", "time_shuffle")
+
+
+def test_history_mode_requires_an_empty_row_with_a_prediction_unless_episode_is_short():
+    with pytest.raises(ValueError, match="no rows with a prediction"):
+        head_skill._check_ablated_trace(_hist_trace(steps=[1]), "t", "frozen_mean")
+    with pytest.raises(ValueError, match="no plain-mode rows"):
+        head_skill._check_ablated_trace(_hist_trace(steps=[1, 2]), "t", "frozen_mean")
+    nan_early = _hist_trace(steps=[1, 2, 3, 4])
+    nan_early["gsp_pred"][1, 0] = np.nan
+    with pytest.raises(ValueError, match="no empty-history row with a prediction"):
+        head_skill._check_ablated_trace(nan_early, "t", "frozen_mean")
+
+
+def test_no_rows_with_a_prediction_has_its_own_message():
+    tr = _raw_trace("zero", [1], lambda s: "zero", lambda s: 0.0)
+    with pytest.raises(ValueError, match="no rows with a prediction"):
+        head_skill._check_ablated_trace(tr, "t", "zero")
+
+
+def test_eval_records_ablate_diff_fraction(tmp_path, monkeypatch):
+    out = _ablate_eval(tmp_path, monkeypatch, "zero")
+    assert out["ablate_diff_fraction"] == 1.0
+    models = _checkpoint(tmp_path / "p", 2000, 50)
+
+    def write(th):
+        return {**_ablated_kw(th, "swap"), "used_of": lambda s, i:
+                _exact(th)(s, i) + (0.5 if i == 0 else 0.0)}
+    monkeypatch.setattr(head_skill, "launch", _fake_launch(
+        models, 50, [], ABLATE_LOG.format("swap"), write_kw=write))
+    out = evaluate(tmp_path / "e2", BASE, seed=2000, model_dir=models, model_num=50,
+                   n_episodes=1, episode_time=None, ablate_pred="swap")
+    assert out["ablate_diff_fraction"] == pytest.approx(1 / R)
+    models = _checkpoint(tmp_path / "q", 2000, 50)
+    monkeypatch.setattr(head_skill, "launch", _fake_launch(models, 50, []))
+    out = evaluate(tmp_path / "e3", BASE, seed=2000, model_dir=models, model_num=50,
+                   n_episodes=1, episode_time=None)
+    assert out["ablate_diff_fraction"] is None
 
 
 def test_eval_ablate_requires_used_to_differ_from_clean_prediction(tmp_path, monkeypatch):

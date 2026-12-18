@@ -127,21 +127,46 @@ def _episode_files(trace_dir: Path):
 
 
 def _check_ablated_trace(tr: dict, name: str, mode: str):
-    """Main records 'none' for burn-in episodes (< GSP_EVAL_FEATURE_STATS_WARMUP_EPISODES) and
-    '<mode>_empty' for history modes while the episode's prediction history is empty: the first
-    act row (initial value) and the second (first ablation call, history still empty)."""
+    """Returns (n_differing, n_plain): finite-prediction rows labelled with the plain mode, and
+    those whose consumed value differs from the clean head output.
+
+    Main records 'none' for burn-in episodes (< GSP_EVAL_FEATURE_STATS_WARMUP_EPISODES). For
+    history modes the label is '<mode>_empty' while the episode's prediction history is empty
+    (Main.py:1123 initial mode, :851-855 applied_mode before append): act step 1 (no prediction
+    yet) and act step 2 (first ablation call), and the consumed value there is the zero init."""
     empty = f"{mode}_empty" if mode in HISTORY_MODES else None
-    first = int(tr["step"].min())
-    for m, step in zip(tr["ablation_mode"].tolist(), tr["step"].tolist()):
+    steps = tr["step"]
+    first = int(steps.min())
+    window = steps < first + ABLATE_EMPTY_STEPS
+    seen = np.isfinite(tr["gsp_pred"][:, 0])
+    modes = tr["ablation_mode"]
+    for m, step in zip(modes.tolist(), steps.tolist()):
         if m != mode and not (m == empty and step < first + ABLATE_EMPTY_STEPS):
             raise ValueError(f"{name}: ablation_mode {m!r} at act step {step}, expected "
                              f"{mode!r}")
-    seen = np.isfinite(tr["gsp_pred"][:, 0])
+    if not seen.any():
+        raise ValueError(f"{name}: no rows with a prediction")
     if mode == "zero" and (tr["gsp_used"][seen] != 0).any():
         raise ValueError(f"{name}: consumed prediction not exactly 0 under ablation zero")
-    if not (tr["gsp_used"][seen] != tr["gsp_pred"][seen]).any():
+    if empty is not None:
+        early = seen & window
+        if not (modes[early] == empty).all():
+            raise ValueError(f"{name}: act row with a prediction inside the empty-history "
+                             f"window is not labelled {empty!r}")
+        if not (tr["gsp_used"][early] == 0).all():
+            raise ValueError(f"{name}: consumed prediction not exactly 0 in the empty-history "
+                             f"window of ablation {mode}")
+        if not early.any() and int(steps.max()) - first + 1 >= ABLATE_EMPTY_STEPS:
+            raise ValueError(f"{name}: no empty-history row with a prediction under ablation "
+                             f"{mode}")
+    plain = seen & (modes == mode)
+    if not plain.any():
+        raise ValueError(f"{name}: no plain-mode rows with a prediction under ablation {mode}")
+    n_diff = int((tr["gsp_used"][plain] != tr["gsp_pred"][plain]).sum())
+    if n_diff == 0:
         raise ValueError(f"{name}: ablation {mode} left the consumed prediction equal to the "
                          "clean head output on every row")
+    return n_diff, int(plain.sum())
 
 
 def _check_eval(tr: dict, name: str, act_as_train: bool = False, ablate=None):
@@ -538,7 +563,7 @@ def evaluate(out: Path, base: dict, seed: int, model_dir: Path, model_num: int,
     if vote_model_nums is not None:
         votes = vote_digests(model_dir, vote_model_nums, model_num)
     trace_dirs, eval_seeds, errors, seconds, success = [], [], [], [], []
-    n_rows = n_disagree = top_sum = 0
+    n_rows = n_disagree = top_sum = diff_rows = plain_rows = 0
     for k in range(first_episode_index, first_episode_index + n_episodes):
         start = time.monotonic()
         try:
@@ -571,7 +596,9 @@ def evaluate(out: Path, base: dict, seed: int, model_dir: Path, model_num: int,
         if avgs is not None:
             _check_avg_engaged(run, actor_avg_tag, *avgs)
         if ablate_pred is not None:
-            _check_ablate_engaged(run, ablate_pred)
+            n_diff, n_plain = _check_ablate_engaged(run, ablate_pred)
+            diff_rows += n_diff
+            plain_rows += n_plain
         success.append(episode_success(run.h5_path))
         seconds.append(time.monotonic() - start)
         trace_dirs.append(str((run.run_dir / "trace").relative_to(out)))
@@ -590,6 +617,7 @@ def evaluate(out: Path, base: dict, seed: int, model_dir: Path, model_num: int,
                 "vote_top_count_mean": top_sum / n_rows if n_rows else None}
                if votes is not None else {}),
             "ablate_pred": ablate_pred,
+            "ablate_diff_fraction": diff_rows / plain_rows if plain_rows else None,
             **({"actor_avg_tag": actor_avg_tag, "actor_avg_digest": avgs[0],
                 "actor_avg_raw_digest": avgs[1]} if avgs is not None else {}),
             **({"first_episode_index": first_episode_index} if first_episode_index else {})}
@@ -643,7 +671,7 @@ def _check_ablate_engaged(run, mode: str):
     for got in found:
         if got != mode:
             raise RuntimeError(f"{run.run_dir}: logged GSP_EVAL_ABLATE_PRED {got} != {mode}")
-    _check_ablated_trace(run.trace, str(run.run_dir), mode)
+    return _check_ablated_trace(run.trace, str(run.run_dir), mode)
 
 
 def _check_design(summaries, trains):
