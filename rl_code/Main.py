@@ -6,7 +6,7 @@ from src.knowledge import build_global_knowledge, build_g_knowledge_all
 from src.hdf5_logger import HDF5Logger
 from src.pred_ablation import (PredHistory, apply_pred_ablation, applied_mode,
                                validate_ablation_config, NOISE_STD_KEY)
-from src.pred_source import (apply_prediction_source, engaged_line,
+from src.pred_source import (apply_prediction_source, prediction_source_engaged_line,
                              resolve_prediction_source, validate_prediction_source)
 from src.obs_delay import ObsDelayBuffer
 from src.obs_mask import ObsMask
@@ -639,7 +639,7 @@ validate_prediction_source(
     e2e=bool(config.get('GSP_E2E_ENABLED')),
     jepa=bool(config.get('GSP_JEPA_ENABLED', False)), actcond=_actcond,
     config=config)
-_gsp_pred_source_line = engaged_line(_gsp_pred_source)
+_gsp_pred_source_line = prediction_source_engaged_line(_gsp_pred_source)
 if _gsp_pred_source_line is not None:
     log.info("%s", _gsp_pred_source_line)
 # [ACTCOND] one-iteration delayed main-replay store (review FIX 2). Baseline

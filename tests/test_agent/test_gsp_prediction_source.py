@@ -9,7 +9,7 @@ from src.env import calculate_gsp_reward
 from src.pred_ablation import PredHistory, apply_pred_ablation
 from src.pred_source import (
     apply_prediction_source,
-    engaged_line,
+    prediction_source_engaged_line,
     resolve_prediction_source,
     validate_prediction_source,
 )
@@ -55,10 +55,10 @@ def test_head_source_never_raises_even_without_head():
 
 
 def test_engaged_line_text():
-    assert engaged_line("previous_label") == (
+    assert prediction_source_engaged_line("previous_label") == (
         "GSP_PREDICTION_SOURCE = previous_label "
         "(ENGAGED: the actor's GSP column is the previous realised label)")
-    assert engaged_line("head") is None
+    assert prediction_source_engaged_line("head") is None
 
 
 def _episode(thetas_deg, head_out, source):
@@ -116,7 +116,7 @@ def test_main_wiring_order_and_consumption_boundary():
     sub = text.index("next_heading_gsp[:] = apply_prediction_source(", raw)
     abl = text.index("next_heading_gsp[:], _pred_ablation_applied = _ablate_step(", raw)
     assert raw < sub < abl
-    assert "validate_prediction_source(" in text and "engaged_line(" in text
+    assert "validate_prediction_source(" in text and "prediction_source_engaged_line(" in text
 
 
 def test_main_resets_prediction_to_zero_at_episode_start():
@@ -161,3 +161,18 @@ def test_cert_persist_config_passes_validation():
         int(persist["GSP_OUTPUT_SIZE"]), e2e=bool(persist.get("GSP_E2E_ENABLED")),
         jepa=bool(persist.get("GSP_JEPA_ENABLED", False)),
         actcond=bool(persist.get("GSP_ACTION_CONDITIONED", False)), config=persist)
+
+
+def test_main_imports_bind_each_name_once():
+    import ast
+    from collections import Counter
+    from pathlib import Path
+
+    tree = ast.parse((Path(__file__).resolve().parents[2] / "rl_code" / "Main.py").read_text())
+    names = Counter(
+        (alias.asname or alias.name).split(".")[0]
+        for node in tree.body
+        if isinstance(node, (ast.Import, ast.ImportFrom))
+        for alias in node.names
+    )
+    assert {n: c for n, c in names.items() if c > 1} == {}
