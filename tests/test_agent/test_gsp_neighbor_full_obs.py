@@ -212,3 +212,12 @@ def test_none_or_absent_key_is_off(config):
     agent = _agent(config, attention=True, env_obs_size=None)
     assert agent._gsp_input_neighbor_full_obs is False
     assert agent.gsp_network_input == 6
+
+
+def test_cert_det_config_differs_from_full_obs_by_one_key():
+    import yaml
+    full = yaml.safe_load((CERT / "base_gate_full_obs.yml").read_text())
+    det = yaml.safe_load((CERT / "base_gate_full_obs_det.yml").read_text())
+    assert det.pop("GSP_PREDICTION_DETERMINISTIC") is True
+    assert "GSP_PREDICTION_DETERMINISTIC" not in full
+    assert det == full
