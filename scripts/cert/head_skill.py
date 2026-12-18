@@ -26,6 +26,7 @@ from src.actor_weight_avg import (  # noqa: E402
     decay_tag)
 from src.actor_layout import actor_input_layout  # noqa: E402
 from src.instrument_trace import checkpoint_digest  # noqa: E402
+from src.pred_ablation import HISTORY_MODES  # noqa: E402
 from src.vote_checkpoints import KEY as VOTE_KEY, vote_model_nums  # noqa: E402
 
 ARM = "GSP-N"
@@ -53,6 +54,13 @@ STATS_SUFFIX = "_feature_stats.npz"
 HEAD_PREFIX = "actor_"
 GSP_SLOT = (OBS_DIM, OBS_DIM + 1)
 HEAD_UPDATES = re.compile(r"GSP offset=(\d+) head_updates_per_episode=(\d+) attempts=(\d+)")
+ABLATE_KEY = "GSP_EVAL_ABLATE_PRED"
+ABLATE_WARMUP_KEY = "GSP_EVAL_FEATURE_STATS_WARMUP_EPISODES"
+ABLATE_MODES = ("zero", "time_shuffle", "frozen_mean", "swap")
+ABLATE_EMPTY_STEPS = 2
+ABLATE_ENGAGED = re.compile(r"GSP_EVAL_ABLATE_PRED = (\S+) \(")
+ABLATE_FAILURE = re.compile(r"^(ValueError|RuntimeError): (?:.*GSP_EVAL_ABLATE_PRED|swap needs)",
+                            re.MULTILINE)
 ACT_ENGAGED = re.compile(r"TEST_ACT_AS_TRAIN ENGAGED .*?\bepsilon=(\S+)")
 ACT_EPSILON = 0.01
 ACT_CLAMP = 1.0
@@ -81,8 +89,10 @@ def eval_seed(train_seed: int, k: int) -> int:
 
 def _config(base: dict, episode_time: int | None, trace: bool, offset: int,
             act_as_train: bool = False, vote_nums=None, avg_decays=None,
-            avg_tag=None) -> dict:
+            avg_tag=None, ablate_pred=None) -> dict:
     config = {**base, "GSP_LEARNING_FREQUENCY": offset, "INSTRUMENT_TRACE": trace}
+    if ablate_pred is not None:
+        config[ABLATE_KEY] = ablate_pred
     if act_as_train:
         config["TEST_ACT_AS_TRAIN"] = True
     if vote_nums is not None:
@@ -116,10 +126,53 @@ def _episode_files(trace_dir: Path):
     return files
 
 
-def _check_eval(tr: dict, name: str, act_as_train: bool = False):
+def _check_ablated_trace(tr: dict, name: str, mode: str):
+    """Returns (n_differing, n_plain): finite-prediction rows labelled with the plain mode, and
+    those whose consumed value differs from the clean head output.
+
+    Main records 'none' for burn-in episodes (< GSP_EVAL_FEATURE_STATS_WARMUP_EPISODES). For
+    history modes the label is '<mode>_empty' while the episode's prediction history is empty
+    (Main.py:1123 initial mode, :851-855 applied_mode before append): act step 1 (no prediction
+    yet) and act step 2 (first ablation call), and the consumed value there is the zero init."""
+    empty = f"{mode}_empty" if mode in HISTORY_MODES else None
+    steps = tr["step"]
+    first = int(steps.min())
+    window = steps < first + ABLATE_EMPTY_STEPS
+    seen = np.isfinite(tr["gsp_pred"][:, 0])
+    modes = tr["ablation_mode"]
+    for m, step in zip(modes.tolist(), steps.tolist()):
+        if m != mode and not (m == empty and step < first + ABLATE_EMPTY_STEPS):
+            raise ValueError(f"{name}: ablation_mode {m!r} at act step {step}, expected "
+                             f"{mode!r}")
+    if not seen.any():
+        raise ValueError(f"{name}: no rows with a prediction")
+    if mode == "zero" and (tr["gsp_used"][seen] != 0).any():
+        raise ValueError(f"{name}: consumed prediction not exactly 0 under ablation zero")
+    if empty is not None:
+        early = seen & window
+        if not (modes[early] == empty).all():
+            raise ValueError(f"{name}: act row with a prediction inside the empty-history "
+                             f"window is not labelled {empty!r}")
+        if not (tr["gsp_used"][early] == 0).all():
+            raise ValueError(f"{name}: consumed prediction not exactly 0 in the empty-history "
+                             f"window of ablation {mode}")
+        if not early.any() and int(steps.max()) - first + 1 >= ABLATE_EMPTY_STEPS:
+            raise ValueError(f"{name}: no empty-history row with a prediction under ablation "
+                             f"{mode}")
+    plain = seen & (modes == mode)
+    if not plain.any():
+        raise ValueError(f"{name}: no plain-mode rows with a prediction under ablation {mode}")
+    n_diff = int((tr["gsp_used"][plain] != tr["gsp_pred"][plain]).sum())
+    if n_diff == 0:
+        raise ValueError(f"{name}: ablation {mode} left the consumed prediction equal to the "
+                         "clean head output on every row")
+    return n_diff, int(plain.sum())
+
+
+def _check_eval(tr: dict, name: str, act_as_train: bool = False, ablate=None):
     if not tr["test_mode"].all():
         raise ValueError(f"{name}: act rows not in test mode")
-    if set(tr["ablation_mode"].tolist()) != {"none"}:
+    if ablate is None and set(tr["ablation_mode"].tolist()) != {"none"}:
         raise ValueError(f"{name}: prediction ablation {set(tr['ablation_mode'].tolist())}")
     slots = {tuple(s) for s in tr["gsp_slot"]}
     if slots != {GSP_SLOT}:
@@ -127,6 +180,11 @@ def _check_eval(tr: dict, name: str, act_as_train: bool = False):
     if tr["gsp_pred"].ndim != 2 or tr["gsp_pred"].shape[1] != 1:
         raise ValueError(f"{name}: gsp_pred shape {tr['gsp_pred'].shape}, expected (n, 1)")
     seen = np.isfinite(tr["gsp_pred"][:, 0])
+    if ablate is not None:
+        if (tr["pred_noise"][seen] != 0).any():
+            raise ValueError(f"{name}: nonzero prediction noise in eval")
+        _check_ablated_trace(tr, name, ablate)
+        return
     if act_as_train:
         if not (tr["pred_noise"][seen] != 0).any():
             raise ValueError(f"{name}: act-as-train eval has no prediction noise")
@@ -157,8 +215,9 @@ def _unique_map(keys, values, what: str, name: str) -> dict:
     return out
 
 
-def _episode_rows(tr: dict, name: str, episode_time: int, act_as_train: bool = False):
-    _check_eval(tr, name, act_as_train)
+def _episode_rows(tr: dict, name: str, episode_time: int, act_as_train: bool = False,
+                  ablate=None):
+    _check_eval(tr, name, act_as_train, ablate)
     if tr["env_step"].size == 0:
         raise ValueError(f"{name}: no env rows")
     theta = _unique_map(tr["env_step"].tolist(), tr["obj_heading"].tolist(), "env_step", name)
@@ -193,7 +252,8 @@ def _episode_rows(tr: dict, name: str, episode_time: int, act_as_train: bool = F
     return rows, y_steps, spread, last
 
 
-def head_dataset(trace_dirs, episode_time: int, act_as_train: bool = False) -> dict:
+def head_dataset(trace_dirs, episode_time: int, act_as_train: bool = False,
+                 ablate=None) -> dict:
     """Act row s carries P_{s-1}, which predicts y_{s-1} = label(theta_{s-1} -> theta_s).
     Persistence is y_{s-2}; act step 1 (no prediction, no persistence) is dropped."""
     pred, y, persist, groups, y_steps, spread, lengths = [], [], [], [], [], [], []
@@ -201,7 +261,7 @@ def head_dataset(trace_dirs, episode_time: int, act_as_train: bool = False) -> d
     for trace_dir in trace_dirs:
         for f in _episode_files(trace_dir):
             rows, ys, sp, last = _episode_rows(dict(np.load(f)), str(f), episode_time,
-                                               act_as_train)
+                                               act_as_train, ablate)
             for p, label, q in rows:
                 pred.append(p)
                 y.append(label)
@@ -473,13 +533,22 @@ def episode_success(h5_path) -> bool:
 def evaluate(out: Path, base: dict, seed: int, model_dir: Path, model_num: int,
              n_episodes: int, episode_time: int | None, offset: int = OFFSET,
              act_as_train: bool = False, first_episode_index: int = 0,
-             vote_model_nums=None, actor_avg_tag=None) -> dict:
+             vote_model_nums=None, actor_avg_tag=None, ablate_pred=None) -> dict:
+    if ablate_pred is not None:
+        if ablate_pred not in ABLATE_MODES:
+            raise ValueError(f"ablate_pred {ablate_pred!r} not in {ABLATE_MODES}")
+        if act_as_train:
+            raise ValueError("ablate_pred cannot be combined with act_as_train")
+        warmup = base.get(ABLATE_WARMUP_KEY)
+        if warmup is not None and int(warmup) > 0:
+            raise ValueError(f"{ABLATE_WARMUP_KEY}={warmup}: every one-episode eval launch is "
+                             "burn-in, Main would record ablation_mode none")
     if act_as_train and vote_model_nums is not None:
         raise ValueError("vote_model_nums cannot be combined with act_as_train")
     if actor_avg_tag is not None and (act_as_train or vote_model_nums is not None):
         raise ValueError("actor_avg_tag cannot be combined with act_as_train or vote_model_nums")
     config = _config(base, episode_time, True, offset, act_as_train, vote_model_nums,
-                     avg_tag=actor_avg_tag)
+                     avg_tag=actor_avg_tag, ablate_pred=ablate_pred)
     train_seed = _train_seed(model_dir)
     if train_seed != seed:
         raise ValueError(f"{model_dir}: train seed {train_seed} != --seed {seed}")
@@ -494,7 +563,7 @@ def evaluate(out: Path, base: dict, seed: int, model_dir: Path, model_num: int,
     if vote_model_nums is not None:
         votes = vote_digests(model_dir, vote_model_nums, model_num)
     trace_dirs, eval_seeds, errors, seconds, success = [], [], [], [], []
-    n_rows = n_disagree = top_sum = 0
+    n_rows = n_disagree = top_sum = diff_rows = plain_rows = 0
     for k in range(first_episode_index, first_episode_index + n_episodes):
         start = time.monotonic()
         try:
@@ -506,6 +575,8 @@ def evaluate(out: Path, base: dict, seed: int, model_dir: Path, model_num: int,
             if votes is not None and VOTE_FAILURE.search(str(exc)):
                 raise
             if avgs is not None and AVG_FAILURE.search(str(exc)):
+                raise
+            if ablate_pred is not None and ABLATE_FAILURE.search(str(exc)):
                 raise
             errors.append({"episode": k, "seed": eval_seed(seed, k),
                            "error": "".join(traceback.format_exception_only(exc))[-2000:]})
@@ -524,6 +595,10 @@ def evaluate(out: Path, base: dict, seed: int, model_dir: Path, model_num: int,
             top_sum += int(np.sum(run.trace["vote_top_count"]))
         if avgs is not None:
             _check_avg_engaged(run, actor_avg_tag, *avgs)
+        if ablate_pred is not None:
+            n_diff, n_plain = _check_ablate_engaged(run, ablate_pred)
+            diff_rows += n_diff
+            plain_rows += n_plain
         success.append(episode_success(run.h5_path))
         seconds.append(time.monotonic() - start)
         trace_dirs.append(str((run.run_dir / "trace").relative_to(out)))
@@ -541,6 +616,8 @@ def evaluate(out: Path, base: dict, seed: int, model_dir: Path, model_num: int,
                 "vote_disagree_frac": n_disagree / n_rows if n_rows else None,
                 "vote_top_count_mean": top_sum / n_rows if n_rows else None}
                if votes is not None else {}),
+            "ablate_pred": ablate_pred,
+            "ablate_diff_fraction": diff_rows / plain_rows if plain_rows else None,
             **({"actor_avg_tag": actor_avg_tag, "actor_avg_digest": avgs[0],
                 "actor_avg_raw_digest": avgs[1]} if avgs is not None else {}),
             **({"first_episode_index": first_episode_index} if first_episode_index else {})}
@@ -585,6 +662,16 @@ def _check_avg_engaged(run, tag: str, avg: str, raw: str):
             raise RuntimeError(f"{run.run_dir}: ENGAGED digest {got_avg} != averaged file {avg}")
         if got_raw != raw:
             raise RuntimeError(f"{run.run_dir}: ENGAGED raw_digest {got_raw} != raw file {raw}")
+
+
+def _check_ablate_engaged(run, mode: str):
+    found = ABLATE_ENGAGED.findall(run.log_text)
+    if not found:
+        raise RuntimeError(f"{run.run_dir}: no 'GSP_EVAL_ABLATE_PRED = ' line in the run log")
+    for got in found:
+        if got != mode:
+            raise RuntimeError(f"{run.run_dir}: logged GSP_EVAL_ABLATE_PRED {got} != {mode}")
+    return _check_ablated_trace(run.trace, str(run.run_dir), mode)
 
 
 def _check_design(summaries, trains):
@@ -662,6 +749,10 @@ def report(eval_dirs, train_dirs, n_boot: int, design: bool = True,
     if len(avg_values) != 1:
         raise ValueError(f"eval summaries mix actor_avg_tag settings: {sorted(avg_values)}")
     avg_tag = json.loads(avg_values.pop())
+    ablate_values = {json.dumps(s.get("ablate_pred")) for _, s in summaries}
+    if len(ablate_values) != 1:
+        raise ValueError(f"eval summaries mix ablate_pred settings: {sorted(ablate_values)}")
+    ablate = json.loads(ablate_values.pop())
     if design:
         _check_design(summaries, trains)
     episode_time = int(summaries[0][1]["episode_time"])
@@ -669,7 +760,8 @@ def report(eval_dirs, train_dirs, n_boot: int, design: bool = True,
     for d, s in sorted(summaries, key=lambda x: (x[1]["seed"], x[1]["model_num"])):
         metrics = None
         if s["n_crashed"] == 0:
-            data = head_dataset([d / t for t in s["trace_dirs"]], episode_time, act_as_train)
+            data = head_dataset([d / t for t in s["trace_dirs"]], episode_time, act_as_train,
+                                ablate)
             metrics = head_skill_metrics(data, n_boot)
         curves.setdefault(str(s["seed"]), []).append({
             "model_num": s["model_num"], "n_crashed": s["n_crashed"],
@@ -685,6 +777,7 @@ def report(eval_dirs, train_dirs, n_boot: int, design: bool = True,
             **({"act_as_train": True} if act_as_train else {}),
             **({"vote_model_nums": vote_nums} if vote_nums is not None else {}),
             **({"actor_avg_tag": avg_tag} if avg_tag is not None else {}),
+            **({"ablate_pred": ablate} if ablate is not None else {}),
             **{f: summaries[0][1][f] for f in POOL_META},
             "curves": curves,
             "primary": verdict12(final, design),
@@ -748,6 +841,7 @@ def main(argv=None):
     sub.choices["eval"].add_argument("--first-episode-index", type=_first_index, default=0)
     sub.choices["eval"].add_argument("--vote-model-nums", type=_vote_nums, default=None)
     sub.choices["eval"].add_argument("--actor-avg-tag", type=_avg_tag, default=None)
+    sub.choices["eval"].add_argument("--ablate-pred", choices=ABLATE_MODES, default=None)
     sub.choices["train"].add_argument("--actor-avg-decays", type=_avg_decays, default=None)
     rp = sub.add_parser("report")
     rp.add_argument("--eval", nargs="+", required=True)
@@ -770,6 +864,8 @@ def main(argv=None):
         return
     with open(a.config) as f:
         base = yaml.safe_load(f)
+    if a.cmd == "eval" and a.ablate_pred is not None and a.act_as_train:
+        sub.choices["eval"].error("--ablate-pred cannot be combined with --act-as-train")
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     if a.cmd == "train":
@@ -779,7 +875,8 @@ def main(argv=None):
         result = evaluate(out, base, a.seed, Path(a.model_dir), a.model_num, a.episodes,
                           a.episode_time, offset=a.offset, act_as_train=a.act_as_train,
                           first_episode_index=a.first_episode_index,
-                          vote_model_nums=a.vote_model_nums, actor_avg_tag=a.actor_avg_tag)
+                          vote_model_nums=a.vote_model_nums, actor_avg_tag=a.actor_avg_tag,
+                          ablate_pred=a.ablate_pred)
     result["config"] = str(a.config)
     dump_strict_json(result, out / f"{a.cmd}.json")
 

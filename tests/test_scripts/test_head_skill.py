@@ -30,7 +30,8 @@ def _label(old_deg, new_deg):
 
 
 def _write_episode(writer, theta, pred_of, test_mode=True, noise=0.0, used_of=None, steps=T,
-                   dup_env=None, dup_act=None, noise_of=None, act_of=None, top_of=None):
+                   dup_env=None, dup_act=None, noise_of=None, act_of=None, top_of=None,
+                   mode_of=None):
     for t in range(steps + 1):
         writer.record_env(t, theta[t], np.zeros(R), np.zeros((R, 24)), np.zeros(R),
                           np.zeros((R, 2)), (0.0, 0.0), np.zeros((R, 3)))
@@ -48,7 +49,8 @@ def _write_episode(writer, theta, pred_of, test_mode=True, noise=0.0, used_of=No
                 acts["vote_top_count"] = top_of(s, i)
             for _ in range(2 if (s, i) == dup_act else 1):
                 writer.record_act(s, i, 1, np.zeros(32), pred, SLOT, test_mode,
-                                  np.array([0.0 if s == 1 else n]), used, "none", **acts)
+                                  np.array([0.0 if s == 1 else n]), used,
+                                  "none" if mode_of is None else mode_of(s, i), **acts)
     writer.close()
 
 
@@ -384,7 +386,8 @@ def _episode_h5(path, attrs, group="episode_0000"):
         f.create_group(group).attrs.update(attrs)
 
 
-def _fake_launch(digest_models, model_num, calls, log_text="", vote=False, success_of=None):
+def _fake_launch(digest_models, model_num, calls, log_text="", vote=False, success_of=None,
+                 write_kw=None):
     full, head = _digests(digest_models, model_num)
 
     def fake(out, config, episodes, seed, test, mnum, model_dir, *rest):
@@ -394,7 +397,8 @@ def _fake_launch(digest_models, model_num, calls, log_text="", vote=False, succe
         th = _thetas(seed % 7)
         _write_episode(w, th, _exact(th), **({"act_of": _explore_once,
                                               "top_of": lambda s, i: 2 + (s % 2)}
-                                             if vote else {}))
+                                             if vote else {}), **({} if write_kw is None
+                                                                  else write_kw(th)))
         trace = dict(np.load(run_dir / "trace" / "trace_ep0.npz"))
         trace["weights_digest"] = np.array([full])
         trace["gsp_head_digest"] = np.array([head] * 3)
@@ -1565,3 +1569,313 @@ def test_report_records_actor_avg_setting(tmp_path):
     assert "actor_avg_tag" not in report(evals, [], n_boot=50, design=False)
     _mark_avg(evals, [0])
     assert report(evals, [], n_boot=50, design=False)["actor_avg_tag"] == AVG_TAG
+
+
+ABLATE_LOG = "GSP_EVAL_ABLATE_PRED = {} (GSP_EVAL_ABLATE_NOISE_STD = None)\n"
+
+
+def _ablated_kw(th, mode, mode_of=None, shift=0.5):
+    empty = f"{mode}_empty" if mode in ("time_shuffle", "frozen_mean") else mode
+    return {"mode_of": mode_of or (lambda s, i: empty if s <= 2 else mode),
+            "used_of": (lambda s, i: 0.0) if mode == "zero"
+            else (lambda s, i: 0.0 if s <= 2 and empty != mode
+                  else _exact(th)(s, i) + shift)}
+
+
+def _ablate_eval(tmp_path, monkeypatch, mode, log=None, calls=None, n_episodes=2,
+                 mode_of=None, shift=0.5, **kw):
+    models = _checkpoint(tmp_path, 2000, 50)
+    monkeypatch.setattr(head_skill, "launch", _fake_launch(
+        models, 50, [] if calls is None else calls,
+        ABLATE_LOG.format(mode) if log is None else log,
+        write_kw=lambda th: _ablated_kw(th, mode, mode_of, shift)))
+    return evaluate(tmp_path / "e", BASE, seed=2000, model_dir=models, model_num=50,
+                    n_episodes=n_episodes, episode_time=None, ablate_pred=mode, **kw)
+
+
+@pytest.mark.parametrize("mode", ["zero", "time_shuffle", "frozen_mean", "swap"])
+def test_eval_ablate_sets_key_and_records_it(tmp_path, monkeypatch, mode):
+    calls = []
+    out = _ablate_eval(tmp_path, monkeypatch, mode, calls=calls)
+    assert all(c[0]["GSP_EVAL_ABLATE_PRED"] == mode for c in calls)
+    assert out["ablate_pred"] == mode and out["n_crashed"] == 0
+    assert out["episode_success"] == [True, True]
+
+
+def test_eval_without_ablate_records_null_and_leaves_key_unset(tmp_path, monkeypatch):
+    models = _checkpoint(tmp_path, 2000, 50)
+    calls = []
+    monkeypatch.setattr(head_skill, "launch", _fake_launch(models, 50, calls))
+    out = evaluate(tmp_path / "e", BASE, seed=2000, model_dir=models, model_num=50,
+                   n_episodes=1, episode_time=None)
+    assert out["ablate_pred"] is None and "GSP_EVAL_ABLATE_PRED" not in calls[0][0]
+
+
+def test_eval_ablate_combines_with_vote_model_nums(tmp_path, monkeypatch):
+    models = _vote_models(tmp_path)
+    calls = []
+    monkeypatch.setattr(head_skill, "launch", _fake_launch(
+        models, 50, calls, _vote_log(models) + ABLATE_LOG.format("zero"), vote=True,
+        write_kw=lambda th: _ablated_kw(th, "zero")))
+    out = evaluate(tmp_path / "e", BASE, seed=2000, model_dir=models, model_num=50,
+                   n_episodes=1, episode_time=None, vote_model_nums=VOTE_NUMS,
+                   ablate_pred="zero")
+    assert calls[0][0]["GSP_EVAL_ABLATE_PRED"] == "zero"
+    assert calls[0][0]["TEST_VOTE_MODEL_NUMS"] == VOTE_NUMS
+    assert out["ablate_pred"] == "zero" and out["vote_model_nums"] == VOTE_NUMS
+
+
+def test_ablate_with_act_as_train_is_rejected(tmp_path, monkeypatch, capsys):
+    models = _checkpoint(tmp_path, 2000, 50)
+    calls = []
+    monkeypatch.setattr(head_skill, "launch", _fake_launch(models, 50, calls))
+    with pytest.raises(ValueError, match="cannot be combined with act_as_train"):
+        evaluate(tmp_path / "e", BASE, seed=2000, model_dir=models, model_num=50,
+                 n_episodes=1, episode_time=None, act_as_train=True, ablate_pred="zero")
+    assert calls == []
+    cfg = tmp_path / "c.yml"
+    cfg.write_text("EPISODE_TIME: 12\n")
+    with pytest.raises(SystemExit):
+        main(["eval", "--config", str(cfg), "--seed", "1", "--episodes", "1", "--model-dir", "m",
+              "--model-num", "50", "--out", str(tmp_path / "o"), "--ablate-pred", "zero",
+              "--act-as-train"])
+    assert "cannot be combined with --act-as-train" in capsys.readouterr().err
+
+
+def test_ablate_rejects_unknown_mode_and_burn_in_config(tmp_path, monkeypatch):
+    models = _checkpoint(tmp_path, 2000, 50)
+    calls = []
+    monkeypatch.setattr(head_skill, "launch", _fake_launch(models, 50, calls))
+    for mode, base, match in [("noise", BASE, "not in"),
+                              ("zero", {**BASE, "GSP_EVAL_FEATURE_STATS_WARMUP_EPISODES": 2},
+                               "burn-in")]:
+        with pytest.raises(ValueError, match=match):
+            evaluate(tmp_path / "e", base, seed=2000, model_dir=models, model_num=50,
+                     n_episodes=1, episode_time=None, ablate_pred=mode)
+    out = _ablate_eval(tmp_path / "ok", monkeypatch, "zero", n_episodes=1)
+    assert out["ablate_pred"] == "zero"
+    with pytest.raises(SystemExit):
+        main(["eval", "--ablate-pred", "noise"])
+    assert calls == []
+
+
+def test_ablate_flag_missing_without_cli_means_none(tmp_path, monkeypatch):
+    cfg = tmp_path / "c.yml"
+    cfg.write_text("EPISODE_TIME: 12\n")
+    got = []
+    monkeypatch.setattr(head_skill, "evaluate", lambda *a, **k: got.append(k) or {})
+    base = ["eval", "--config", str(cfg), "--seed", "1", "--episodes", "1", "--model-dir", "m",
+            "--model-num", "50", "--out", str(tmp_path / "o")]
+    main(base)
+    main(base + ["--ablate-pred", "swap"])
+    assert got[0]["ablate_pred"] is None and got[1]["ablate_pred"] == "swap"
+
+
+@pytest.mark.parametrize("log,match", [
+    ("", "no 'GSP_EVAL_ABLATE_PRED = ' line"),
+    (ABLATE_LOG.format("none"), "logged GSP_EVAL_ABLATE_PRED none != zero"),
+    (ABLATE_LOG.format("swap"), "logged GSP_EVAL_ABLATE_PRED swap != zero"),
+    (ABLATE_LOG.format("zero") + ABLATE_LOG.format("swap"), "swap != zero"),
+])
+def test_eval_ablate_requires_matching_log_line(tmp_path, monkeypatch, log, match):
+    with pytest.raises(RuntimeError, match=match):
+        _ablate_eval(tmp_path, monkeypatch, "zero", log=log)
+
+
+@pytest.mark.parametrize("mode_of,match", [
+    (lambda s, i: "none", "ablation_mode 'none' at act step 1, expected 'zero'"),
+    (lambda s, i: "swap" if (s, i) == (5, 1) else "zero", "'swap' at act step 5"),
+    (lambda s, i: "zero_empty", "'zero_empty' at act step 1"),
+])
+def test_eval_ablate_requires_every_row_in_mode(tmp_path, monkeypatch, mode_of, match):
+    with pytest.raises(ValueError, match=match):
+        _ablate_eval(tmp_path, monkeypatch, "zero", mode_of=mode_of)
+
+
+def test_ablate_empty_history_rows_only_on_first_two_steps_of_history_modes(tmp_path,
+                                                                           monkeypatch):
+    for mode in ("time_shuffle", "frozen_mean"):
+        _ablate_eval(tmp_path / mode, monkeypatch, mode, n_episodes=1,
+                     mode_of=lambda s, i, m=mode: m if s > 2 else f"{m}_empty")
+        with pytest.raises(ValueError, match="at act step 3"):
+            _ablate_eval(tmp_path / (mode + "x"), monkeypatch, mode, n_episodes=1,
+                         mode_of=lambda s, i, m=mode: m if s > 3 else f"{m}_empty")
+        with pytest.raises(ValueError, match="not labelled"):
+            _ablate_eval(tmp_path / (mode + "1"), monkeypatch, mode, n_episodes=1,
+                         mode_of=lambda s, i, m=mode: m if s > 1 else f"{m}_empty")
+    with pytest.raises(ValueError, match="'swap_empty' at act step 1"):
+        _ablate_eval(tmp_path / "swap", monkeypatch, "swap",
+                     mode_of=lambda s, i: "swap_empty" if s == 1 else "swap")
+
+
+def _raw_trace(mode, steps, mode_of, used_of, pred_of=lambda s: 0.3):
+    n = len(steps)
+    return {"step": np.array(steps), "ablation_mode": np.array([mode_of(s) for s in steps]),
+            "gsp_pred": np.array([[np.nan if s == 1 else pred_of(s)] for s in steps]),
+            "gsp_used": np.array([[used_of(s)] for s in steps])}
+
+
+def _hist_trace(mode="frozen_mean", steps=range(1, 8), used_of=None, mode_of=None, pred_of=None):
+    kw = {} if pred_of is None else {"pred_of": pred_of}
+    return _raw_trace(mode, list(steps),
+                      mode_of or (lambda s: f"{mode}_empty" if s <= 2 else mode),
+                      used_of or (lambda s: 0.0 if s <= 2 else 0.9), **kw)
+
+
+def test_history_mode_difference_must_hold_on_plain_rows_not_the_empty_row():
+    assert head_skill._check_ablated_trace(_hist_trace(), "t", "frozen_mean") == (5, 5)
+    with pytest.raises(ValueError, match="left the consumed prediction equal"):
+        head_skill._check_ablated_trace(
+            _hist_trace(used_of=lambda s: 0.0 if s <= 2 else 0.3), "t", "frozen_mean")
+
+
+def test_history_mode_empty_window_rows_must_be_labelled_and_exactly_zero():
+    with pytest.raises(ValueError, match="not exactly 0 in the empty-history window"):
+        head_skill._check_ablated_trace(
+            _hist_trace("time_shuffle", used_of=lambda s: 0.1 if s == 2 else 0.9), "t",
+            "time_shuffle")
+    with pytest.raises(ValueError, match="not labelled 'time_shuffle_empty'"):
+        head_skill._check_ablated_trace(
+            _hist_trace("time_shuffle", mode_of=lambda s: "time_shuffle_empty" if s == 1
+                        else "time_shuffle"), "t", "time_shuffle")
+
+
+def test_history_mode_requires_an_empty_row_with_a_prediction_unless_episode_is_short():
+    with pytest.raises(ValueError, match="no rows with a prediction"):
+        head_skill._check_ablated_trace(_hist_trace(steps=[1]), "t", "frozen_mean")
+    with pytest.raises(ValueError, match="no plain-mode rows"):
+        head_skill._check_ablated_trace(_hist_trace(steps=[1, 2]), "t", "frozen_mean")
+    nan_early = _hist_trace(steps=[1, 2, 3, 4])
+    nan_early["gsp_pred"][1, 0] = np.nan
+    with pytest.raises(ValueError, match="no empty-history row with a prediction"):
+        head_skill._check_ablated_trace(nan_early, "t", "frozen_mean")
+
+
+def test_no_rows_with_a_prediction_has_its_own_message():
+    tr = _raw_trace("zero", [1], lambda s: "zero", lambda s: 0.0)
+    with pytest.raises(ValueError, match="no rows with a prediction"):
+        head_skill._check_ablated_trace(tr, "t", "zero")
+
+
+def test_eval_records_ablate_diff_fraction(tmp_path, monkeypatch):
+    out = _ablate_eval(tmp_path, monkeypatch, "zero")
+    assert out["ablate_diff_fraction"] == 1.0
+    models = _checkpoint(tmp_path / "p", 2000, 50)
+
+    def write(th):
+        return {**_ablated_kw(th, "swap"), "used_of": lambda s, i:
+                _exact(th)(s, i) + (0.5 if i == 0 else 0.0)}
+    monkeypatch.setattr(head_skill, "launch", _fake_launch(
+        models, 50, [], ABLATE_LOG.format("swap"), write_kw=write))
+    out = evaluate(tmp_path / "e2", BASE, seed=2000, model_dir=models, model_num=50,
+                   n_episodes=1, episode_time=None, ablate_pred="swap")
+    assert out["ablate_diff_fraction"] == pytest.approx(1 / R)
+    models = _checkpoint(tmp_path / "q", 2000, 50)
+    monkeypatch.setattr(head_skill, "launch", _fake_launch(models, 50, []))
+    out = evaluate(tmp_path / "e3", BASE, seed=2000, model_dir=models, model_num=50,
+                   n_episodes=1, episode_time=None)
+    assert out["ablate_diff_fraction"] is None
+
+
+def test_eval_ablate_requires_used_to_differ_from_clean_prediction(tmp_path, monkeypatch):
+    with pytest.raises(ValueError, match="left the consumed prediction equal"):
+        _ablate_eval(tmp_path, monkeypatch, "swap", shift=0.0)
+
+
+def test_eval_ablate_differing_on_some_rows_is_enough(tmp_path, monkeypatch):
+    models = _checkpoint(tmp_path, 2000, 50)
+
+    def write(th):
+        kw = _ablated_kw(th, "swap")
+        return {**kw, "used_of": lambda s, i: _exact(th)(s, i) + (0.5 if (s, i) == (6, 2) else 0)}
+    monkeypatch.setattr(head_skill, "launch", _fake_launch(
+        models, 50, [], ABLATE_LOG.format("swap"), write_kw=write))
+    out = evaluate(tmp_path / "e", BASE, seed=2000, model_dir=models, model_num=50,
+                   n_episodes=1, episode_time=None, ablate_pred="swap")
+    assert out["n_crashed"] == 0
+
+
+def test_eval_ablate_zero_needs_exactly_zero_consumed(tmp_path, monkeypatch):
+    models = _checkpoint(tmp_path, 2000, 50)
+    monkeypatch.setattr(head_skill, "launch", _fake_launch(
+        models, 50, [], ABLATE_LOG.format("zero"),
+        write_kw=lambda th: {**_ablated_kw(th, "zero"),
+                             "used_of": lambda s, i: 1e-12 if (s, i) == (6, 2) else 0.0}))
+    with pytest.raises(ValueError, match="not exactly 0 under ablation zero"):
+        evaluate(tmp_path / "e", BASE, seed=2000, model_dir=models, model_num=50,
+                 n_episodes=1, episode_time=None, ablate_pred="zero")
+
+
+def test_eval_ablate_engagement_failure_in_main_aborts_once(tmp_path, monkeypatch):
+    models = _checkpoint(tmp_path, 2000, 50)
+    for text in ("ValueError: Unknown GSP_EVAL_ABLATE_PRED mode 'x'",
+                 "ValueError: swap needs at least 2 robots, got 1."):
+        calls = []
+
+        def failing(*args, text=text, calls=calls):
+            calls.append(args)
+            raise RuntimeError(f"Main.py exited 1:\n{text}")
+        monkeypatch.setattr(head_skill, "launch", failing)
+        with pytest.raises(RuntimeError, match="GSP_EVAL_ABLATE_PRED|swap needs"):
+            evaluate(tmp_path / "e", BASE, seed=2000, model_dir=models, model_num=50,
+                     n_episodes=3, episode_time=None, ablate_pred="swap")
+        assert len(calls) == 1
+
+
+def test_eval_ablate_ordinary_crash_is_recorded(tmp_path, monkeypatch):
+    models = _checkpoint(tmp_path, 2000, 50)
+
+    def crash(*args):
+        raise RuntimeError("Main.py exited 1:\nKeyError: x")
+    monkeypatch.setattr(head_skill, "launch", crash)
+    out = evaluate(tmp_path / "e", BASE, seed=2000, model_dir=models, model_num=50,
+                   n_episodes=2, episode_time=None, ablate_pred="zero")
+    assert out["n_crashed"] == 2 and out["ablate_pred"] == "zero"
+
+
+def test_ablated_trace_still_refused_without_the_flag(tmp_path):
+    th = _thetas(0)
+    for k in range(2):
+        _write_episode(TraceWriter(str(tmp_path / f"t{k}"), T), th, _exact(th),
+                       **_ablated_kw(th, "zero"))
+    dirs = [tmp_path / "t0", tmp_path / "t1"]
+    with pytest.raises(ValueError, match="prediction ablation"):
+        head_dataset(dirs, T)
+    d = head_dataset(dirs, T, ablate="zero")
+    assert np.array_equal(d["pred"], d["y"])
+    with pytest.raises(ValueError, match="expected 'swap'"):
+        head_dataset(dirs, T, ablate="swap")
+
+
+def _mark_ablate(evals, which, mode):
+    for d in which:
+        s = json.loads((evals[d] / "eval.json").read_text())
+        s["ablate_pred"] = mode
+        (evals[d] / "eval.json").write_text(json.dumps(s))
+
+
+def test_report_scores_clean_head_output_and_labels_the_mode(tmp_path):
+    evals, _ = _design(tmp_path, seeds=(2000,), points=(0,), n_episodes=2)
+    clean = report(evals, [], n_boot=50, design=False)
+    assert "ablate_pred" not in clean
+    th = _thetas(1)
+    for t in json.loads((evals[0] / "eval.json").read_text())["trace_dirs"]:
+        for f in (evals[0] / t).glob("trace_ep*.npz"):
+            f.unlink()
+        _write_episode(TraceWriter(str(evals[0] / t), T), th, _exact(th),
+                       **_ablated_kw(th, "zero"))
+    _mark_ablate(evals, [0], "zero")
+    r = report(evals, [], n_boot=50, design=False)
+    assert r["ablate_pred"] == "zero"
+    m = r["curves"]["2000"][0]["metrics"]
+    assert m["r2_head"] == pytest.approx(1.0) and m["pred_std"] > 0
+
+
+def test_report_rejects_ablated_trace_without_mark_and_mixed_marks(tmp_path):
+    evals, _ = _design(tmp_path, seeds=(2000, 2001), points=(0,), n_episodes=2)
+    _mark_ablate(evals, [0], "zero")
+    with pytest.raises(ValueError, match="mix ablate_pred"):
+        report(evals, [], n_boot=50, design=False)
+    with pytest.raises(ValueError, match="ablation_mode 'none'"):
+        _mark_ablate(evals, [1], "zero")
+        report(evals, [], n_boot=50, design=False)
