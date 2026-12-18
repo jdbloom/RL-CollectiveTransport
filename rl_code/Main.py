@@ -6,6 +6,8 @@ from src.knowledge import build_global_knowledge, build_g_knowledge_all
 from src.hdf5_logger import HDF5Logger
 from src.pred_ablation import (PredHistory, apply_pred_ablation, applied_mode,
                                validate_ablation_config, NOISE_STD_KEY)
+from src.pred_source import (apply_prediction_source, engaged_line,
+                             resolve_prediction_source, validate_prediction_source)
 from src.obs_delay import ObsDelayBuffer
 from src.obs_mask import ObsMask
 from src.restore_splice import RestoreSplice
@@ -626,6 +628,18 @@ if _actcond:
     _batched_actor_forward = False
 else:
     log.info("GSP_ACTION_CONDITIONED: off")
+# GSP_PREDICTION_SOURCE (src/pred_source.py): 'head' (default) leaves the
+# actor's GSP column untouched; 'previous_label' substitutes the previous
+# step's realised label for the head output at the predict site below.
+_gsp_pred_source = resolve_prediction_source(config)
+_gsp_output_size = config.get('GSP_OUTPUT_SIZE')
+validate_prediction_source(
+    _gsp_pred_source, bool(config.get('GSP')),
+    1 if _gsp_output_size is None else int(_gsp_output_size),
+    e2e=bool(config.get('GSP_E2E_ENABLED')),
+    jepa=bool(config.get('GSP_JEPA_ENABLED', False)), actcond=_actcond)
+if engaged_line(_gsp_pred_source) is not None:
+    log.info("%s", engaged_line(_gsp_pred_source))
 # [ACTCOND] one-iteration delayed main-replay store (review FIX 2). Baseline
 # arms store next_state == the exact state acted on at t+1 (fresh splice).
 # The actcond act site re-chooses the splice row at t+1, so the immediately
@@ -1007,6 +1021,10 @@ try:
                 _gsp_K = int(config.get('GSP_ENCODER_DIM', 32)) if config.get('GSP') else 1
             else:
                 _gsp_K = getattr(_model_for_gsp_k, 'gsp_network_output', 1) if config.get('GSP') else 1
+            validate_prediction_source(
+                _gsp_pred_source, bool(config.get('GSP')), _gsp_K,
+                e2e=bool(config.get('GSP_E2E_ENABLED')),
+                jepa=bool(config.get('GSP_JEPA_ENABLED', False)), actcond=_actcond)
             next_heading_gsp = np.zeros((Utility.params['num_robots'], _gsp_K))
             old_heading_gsp = np.zeros((Utility.params['num_robots'], _gsp_K))
             _raw_heading_gsp = np.zeros((Utility.params['num_robots'], _gsp_K))
@@ -1493,7 +1511,9 @@ try:
                         config['GSP'],
                         old_cyl_ang,
                         obj_stats[5],
-                        next_heading_gsp,
+                        # previous_label: score the head's own (raw) prediction, not
+                        # the substituted label the actor consumed.
+                        next_heading_gsp if _gsp_pred_source == 'head' else _raw_heading_gsp,
                         Utility.params['num_robots']
                     )
                     # Diagnostic (2026-04-20 audit): accumulate raw per-step rotation
@@ -1865,6 +1885,12 @@ try:
                         # The actcond path ablates its forecast stack above.
                         if not _actcond:
                             _raw_heading_gsp[:] = next_heading_gsp
+                            # previous_label: the actor's GSP column becomes the
+                            # realised label of the step just observed (label,
+                            # from calculate_gsp_reward this iteration), no noise;
+                            # ablation below applies on top of it. 'head' no-op.
+                            next_heading_gsp[:] = apply_prediction_source(
+                                _gsp_pred_source, next_heading_gsp, label)
                         if _gsp_eval_ablate_pred != 'none' and not _in_stats_warmup and not _actcond:
                             next_heading_gsp[:], _pred_ablation_applied = _ablate_step(
                                 next_heading_gsp.copy())
