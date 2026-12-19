@@ -47,7 +47,7 @@ class ProgressShaping:
     def reset(self) -> None:
         self._d_prev = None
 
-    def step(self, d_new) -> float:
+    def step(self, d_new, terminal=False) -> float:
         if not self.enabled:
             return 0.0
         d_new = float(d_new)
@@ -55,6 +55,8 @@ class ProgressShaping:
         self._d_prev = d_new
         if d_prev is None:
             return 0.0
+        if terminal:
+            return self.k * d_prev
         return self.k * (d_prev - self.gamma * d_new)
 
 
