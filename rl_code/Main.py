@@ -852,6 +852,8 @@ log.info("%s", progress_shaping_startup_line(_progress_shaping.k))
 
 _success_terminal = build_success_terminal(config)
 log.info("%s", success_terminal_startup_line(_success_terminal.reward))
+_n_step_cfg = config.get('N_STEP')
+log.info("N_STEP = %s", 1 if _n_step_cfg is None else _n_step_cfg)
 
 # M2 — eval-time GSP prediction ablation (GSP_EVAL_ABLATE_PRED), see
 # src/pred_ablation.py for the modes. Applied ONCE per step to the (R, K)
@@ -2346,7 +2348,9 @@ try:
                                                                     _step_store_done,
                                                                     gsp_obs=e2e_gsp_obs[i] if _needs_gsp_obs else None,
                                                                     gsp_label=e2e_gsp_label if config.get('GSP_E2E_ENABLED') else None,
-                                                                    phi=sf_phi)
+                                                                    phi=sf_phi,
+                                                                    agent=i,
+                                                                    step=time_steps)
                                             elif _actcond:
                                                 _succ_stored += 1
                                                 # [ACTCOND] FIX 2: one-iteration
@@ -2386,7 +2390,9 @@ try:
                                                                     _step_store_done,
                                                                     gsp_obs=e2e_gsp_obs[i] if _needs_gsp_obs else None,
                                                                     gsp_label=e2e_gsp_label if config.get('GSP_E2E_ENABLED') else None,
-                                                                    phi=sf_phi)
+                                                                    phi=sf_phi,
+                                                                    agent=i,
+                                                                    step=time_steps)
 
                         r.append(rewards[i][0])
                         if _trace is not None:
@@ -2750,6 +2756,9 @@ try:
                             )
 
                     if episode_done:
+                        if train_mode and learning_scheme != 'None':
+                            for _m in (models if args.independent_learning else [model]):
+                                _m.end_episode()
                         # [ACTCOND] FIX 2 terminal flush: no t+1 act exists —
                         # complete any pending delayed store with the held
                         # new_agent_states fallback (chosen_row_t basis). On
