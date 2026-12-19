@@ -13,6 +13,8 @@ KEY = "PROGRESS_SHAPING_COEF"
 
 def resolve_progress_shaping_coef(config) -> float:
     value = config.get(KEY)
+    if isinstance(value, bool):
+        raise ValueError(f"{KEY} must be a number, got bool {value}.")
     return 0.0 if value is None else float(value)
 
 
@@ -29,9 +31,9 @@ def validate_progress_shaping(k, gamma) -> None:
         raise ValueError(f"{KEY}={k} requires a finite GAMMA, got {gamma}.")
 
 
-def progress_shaping_engaged_line(k):
+def progress_shaping_startup_line(k):
     if k == 0.0:
-        return None
+        return f"{KEY}: off"
     return f"{KEY} = {k} (ENGAGED: reward += k*(d_prev - GAMMA*d_new), Phi=-k*distance_to_goal)"
 
 
@@ -60,4 +62,8 @@ def build_progress_shaping(config) -> ProgressShaping:
     k = resolve_progress_shaping_coef(config)
     gamma = config.get("GAMMA")
     validate_progress_shaping(k, None if gamma is None else float(gamma))
+    bonus = config.get("GOAL_BONUS")
+    if k != 0.0 and bonus is not None and float(bonus) != 0.0:
+        raise ValueError(
+            f"{KEY}={k} with GOAL_BONUS={bonus}: the terminal row would carry a non-zero potential.")
     return ProgressShaping(k, 0.0 if gamma is None else float(gamma))

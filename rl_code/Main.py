@@ -14,7 +14,7 @@ from src.restore_splice import RestoreSplice
 from src.contact_rule import ContactRule
 from src.actor_layout import actor_input_layout
 from src.goal_rule import GoalBonusRule
-from src.progress_shaping import build_progress_shaping, progress_shaping_engaged_line
+from src.progress_shaping import build_progress_shaping, progress_shaping_startup_line
 from src.zmq_diagnostics import DiagnosticSocket
 from src.diagnostics import ExperimentLogger
 from src.instrument_trace import TraceWriter, CallCounter, checkpoint_digest, stats_snapshot
@@ -847,9 +847,7 @@ _goal_rule = GoalBonusRule(config)
 log.info(_goal_rule.startup_line())
 
 _progress_shaping = build_progress_shaping(config)
-_progress_shaping_line = progress_shaping_engaged_line(_progress_shaping.k)
-if _progress_shaping_line is not None:
-    log.info("%s", _progress_shaping_line)
+log.info("%s", progress_shaping_startup_line(_progress_shaping.k))
 
 # M2 — eval-time GSP prediction ablation (GSP_EVAL_ABLATE_PRED), see
 # src/pred_ablation.py for the modes. Applied ONCE per step to the (R, K)
