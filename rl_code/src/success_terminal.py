@@ -50,6 +50,32 @@ def terminal_store_decision(engaged, episode_done, reached_goal, done):
     return False, done
 
 
+def drop_reasons(time_steps, contact_done, goal_done, train_mode, learning_scheme, failed_robots, total):
+    reasons = {}
+    if time_steps <= 2:
+        reasons["time_steps<=2"] = total
+    if contact_done:
+        reasons["contact_logical_done"] = total
+    if goal_done:
+        reasons["goal_logical_done"] = total
+    if not train_mode:
+        reasons["not_train_mode"] = total
+    if learning_scheme == "None":
+        reasons["learning_scheme_None"] = total
+    if failed_robots:
+        reasons["failed_robots"] = failed_robots
+    return reasons
+
+
+def success_store_report(episode, tick, stored, total, raw_reward, reasons):
+    line = (f"SUCCESS_TERMINAL stored: episode={episode} tick={tick} "
+            f"robots_stored={stored} of {total} raw_reward={raw_reward}")
+    if stored >= total:
+        return "INFO", line
+    detail = " ".join(f"{k}={v}" for k, v in reasons.items())
+    return "WARNING", f"{line} reasons: {detail}"
+
+
 class SuccessTerminal:
     def __init__(self, reward):
         self.reward = reward

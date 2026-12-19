@@ -123,3 +123,39 @@ def test_main_wires_guard():
     assert "terminal_store_decision(" in src
     assert "if _store_tick:" in src
     assert "terminal=_success_tick" in src
+
+
+from src.success_terminal import drop_reasons, success_store_report
+
+
+def test_report_full_store_info():
+    level, text = success_store_report(3, 120, 4, 4, -1.5, {})
+    assert level == "INFO"
+    assert text == "SUCCESS_TERMINAL stored: episode=3 tick=120 robots_stored=4 of 4 raw_reward=-1.5"
+
+
+def test_report_partial_store_warning_with_reasons():
+    level, text = success_store_report(3, 120, 3, 4, 7.0, {"failed_robots": 1})
+    assert level == "WARNING"
+    assert text.startswith("SUCCESS_TERMINAL stored: episode=3 tick=120 robots_stored=3 of 4 raw_reward=7.0")
+    assert "failed_robots=1" in text
+
+
+def test_report_zero_store_warning():
+    level, text = success_store_report(0, 2, 0, 4, 0.0, {"time_steps<=2": 4})
+    assert level == "WARNING"
+    assert "robots_stored=0 of 4" in text and "time_steps<=2=4" in text
+
+
+def test_drop_reasons_counts():
+    assert drop_reasons(10, False, False, True, "x", 0, 4) == {}
+    assert drop_reasons(2, False, False, True, "x", 0, 4) == {"time_steps<=2": 4}
+    assert drop_reasons(10, True, True, True, "x", 0, 4) == {"contact_logical_done": 4, "goal_logical_done": 4}
+    assert drop_reasons(10, False, False, False, "None", 1, 4) == {
+        "not_train_mode": 4, "learning_scheme_None": 4, "failed_robots": 1}
+
+
+def test_main_wires_report():
+    src = MAIN_PY.read_text()
+    assert "success_store_report(" in src
+    assert src.count("_succ_stored += 1") == 3
