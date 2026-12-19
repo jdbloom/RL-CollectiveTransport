@@ -230,3 +230,12 @@ def test_cert_zero_config_differs_from_det_by_one_key():
     assert zero.pop("GSP_ZERO_OUT_SIGNAL") is True
     assert "GSP_ZERO_OUT_SIGNAL" not in det
     assert zero == det
+
+
+def test_cert_mem1m_config_differs_from_full_obs_by_one_value():
+    import yaml
+    full = yaml.safe_load((CERT / "base_gate_full_obs.yml").read_text())
+    big = yaml.safe_load((CERT / "base_gate_full_obs_mem1m.yml").read_text())
+    assert full["MEM_SIZE"] == 100000 and big["MEM_SIZE"] == 1000000
+    full["MEM_SIZE"] = big["MEM_SIZE"]
+    assert big == full
