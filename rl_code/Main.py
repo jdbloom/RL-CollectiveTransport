@@ -14,6 +14,7 @@ from src.restore_splice import RestoreSplice
 from src.contact_rule import ContactRule
 from src.actor_layout import actor_input_layout
 from src.goal_rule import GoalBonusRule
+from src.progress_shaping import build_progress_shaping, progress_shaping_startup_line
 from src.zmq_diagnostics import DiagnosticSocket
 from src.diagnostics import ExperimentLogger
 from src.instrument_trace import TraceWriter, CallCounter, checkpoint_digest, stats_snapshot
@@ -845,6 +846,9 @@ log.info(_contact_rule.startup_line())
 _goal_rule = GoalBonusRule(config)
 log.info(_goal_rule.startup_line())
 
+_progress_shaping = build_progress_shaping(config)
+log.info("%s", progress_shaping_startup_line(_progress_shaping.k))
+
 # M2 — eval-time GSP prediction ablation (GSP_EVAL_ABLATE_PRED), see
 # src/pred_ablation.py for the modes. Applied ONCE per step to the (R, K)
 # array of all robots' predictions (_ablate_step) before it is spliced into
@@ -1152,6 +1156,7 @@ try:
             prev_obj_stats = obj_stats.copy()
             prev_cyl_dist2goal = float(env_observations[0][6]) if len(env_observations) > 0 else 0.0
             ep_step_counter = 0
+            _progress_shaping.reset()
 
             # Raw (pre-scale/clip) diff_rad accumulator for the 2026-04-20 signal-
             # distribution diagnostic. Populated in the env.calculate_gsp_reward
@@ -2184,6 +2189,7 @@ try:
                     _restore_slot = _restore_splice.slot_values(_restore_true)
 
                     _env_raw_step = [0.0] * Utility.params['num_robots']
+                    _shaping_term = _progress_shaping.step(env_observations[0][6])
                     for i in range(Utility.params['num_robots']):
                         g_knowledge = g_knowledge_all[i]
                         prox_values = env_observations[i][7:]
@@ -2210,6 +2216,8 @@ try:
                         # bit-identical reward stream.
                         if _goal_now:
                             rewards[i] += _goal_rule.bonus
+                        if _shaping_term != 0.0:
+                            rewards[i] += _shaping_term
                         # H-phase5-2 reward shaping: when GSP_REWARD_COEF > 0, add
                         # gsp_reward[i] (signed prediction-error penalty in [-2, 0])
                         # scaled by coef to the actor's training reward. Default 0.0
