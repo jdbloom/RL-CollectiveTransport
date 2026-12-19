@@ -221,3 +221,12 @@ def test_cert_det_config_differs_from_full_obs_by_one_key():
     assert det.pop("GSP_PREDICTION_DETERMINISTIC") is True
     assert "GSP_PREDICTION_DETERMINISTIC" not in full
     assert det == full
+
+
+def test_cert_zero_config_differs_from_det_by_one_key():
+    import yaml
+    det = yaml.safe_load((CERT / "base_gate_full_obs_det.yml").read_text())
+    zero = yaml.safe_load((CERT / "base_gate_full_obs_zero.yml").read_text())
+    assert zero.pop("GSP_ZERO_OUT_SIGNAL") is True
+    assert "GSP_ZERO_OUT_SIGNAL" not in det
+    assert zero == det
