@@ -20,6 +20,14 @@ ARMS = {
         "EPS_DEC": 0.000002,
         "EPS_MIN": 0.05,
     },
+    "b1_term0": {"SUCCESS_TERMINAL_REWARD": 0.0},
+    "b2_term100": {"SUCCESS_TERMINAL_REWARD": 100.0},
+    "b3_nstep5": {"N_STEP": 5},
+    "b4_nstep5_term100": {"N_STEP": 5, "SUCCESS_TERMINAL_REWARD": 100.0},
+    "b5_nstep20_term100": {"N_STEP": 20, "SUCCESS_TERMINAL_REWARD": 100.0},
+    "b6_shape_term0_nstep5": {"PROGRESS_SHAPING_COEF": 100.0, "SUCCESS_TERMINAL_REWARD": 0.0, "N_STEP": 5},
+    "b7_shape_term0_nstep5_gamma997": {"PROGRESS_SHAPING_COEF": 100.0, "SUCCESS_TERMINAL_REWARD": 0.0, "N_STEP": 5, "GAMMA": 0.997},
+    "b8_nstep5_term100_gamma997": {"N_STEP": 5, "SUCCESS_TERMINAL_REWARD": 100.0, "GAMMA": 0.997},
 }
 
 
