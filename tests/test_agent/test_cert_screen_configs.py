@@ -44,6 +44,14 @@ ARMS = {
     "d6_scale001_gamma99_term1000": {"REWARD_SCALE": 0.001, "GAMMA": 0.99, "SUCCESS_TERMINAL_REWARD": 1000.0},
     "d7_scale01_gamma997_term100": {"REWARD_SCALE": 0.01, "GAMMA": 0.997, "SUCCESS_TERMINAL_REWARD": 100.0},
     "d8_scale001_gamma997_term1000": {"REWARD_SCALE": 0.001, "GAMMA": 0.997, "SUCCESS_TERMINAL_REWARD": 1000.0},
+    "e1_scale1": {"REWARD_SCALE": 1.0, "Q_TARGET_CLIP": 10000.0},
+    "e2_scale3": {"REWARD_SCALE": 3.0, "Q_TARGET_CLIP": 30000.0},
+    "e3_lr3e4": {"LR": 0.0003},
+    "e4_lr1e3": {"LR": 0.001},
+    "e5_scale1_lr3e4": {"REWARD_SCALE": 1.0, "Q_TARGET_CLIP": 10000.0, "LR": 0.0003},
+    "e6_scale03": {"REWARD_SCALE": 0.3, "Q_TARGET_CLIP": 3000.0},
+    "e7_scale03_lr3e4": {"REWARD_SCALE": 0.3, "Q_TARGET_CLIP": 3000.0, "LR": 0.0003},
+    "e8_lr3e5": {"LR": 3e-05},
 }
 
 
