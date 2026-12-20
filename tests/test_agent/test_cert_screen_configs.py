@@ -52,6 +52,14 @@ ARMS = {
     "e6_scale03": {"REWARD_SCALE": 0.3, "Q_TARGET_CLIP": 3000.0},
     "e7_scale03_lr3e4": {"REWARD_SCALE": 0.3, "Q_TARGET_CLIP": 3000.0, "LR": 0.0003},
     "e8_lr3e5": {"LR": 3e-05},
+    "f1_base": {},
+    "f2_lr3e5": {"LR": 3e-05},
+    "f3_lr1e5": {"LR": 1e-05},
+    "f4_lr3e5_mem1m": {"LR": 3e-05, "MEM_SIZE": 1000000},
+    "f5_mem1m": {"MEM_SIZE": 1000000},
+    "f6_lr3e5_scale3": {"LR": 3e-05, "REWARD_SCALE": 3.0, "Q_TARGET_CLIP": 30000.0},
+    "f7_lr3e5_mse_term100_gamma99": {"LR": 3e-05, "CRITIC_LOSS": "mse", "SUCCESS_TERMINAL_REWARD": 100.0, "GAMMA": 0.99},
+    "f8_lr3e5_sync20000": {"LR": 3e-05, "REPLACE_TARGET_COUNTER": 20000},
 }
 
 
