@@ -36,6 +36,14 @@ ARMS = {
     "c6_mse_nstep5_term100": {"CRITIC_LOSS": "mse", "N_STEP": 5, "SUCCESS_TERMINAL_REWARD": 100.0},
     "c7_huber_term1000": {"SUCCESS_TERMINAL_REWARD": 1000.0},
     "c8_mse_term100_gamma99": {"CRITIC_LOSS": "mse", "SUCCESS_TERMINAL_REWARD": 100.0, "GAMMA": 0.99},
+    "d1_scale01": {"REWARD_SCALE": 0.01},
+    "d2_scale001": {"REWARD_SCALE": 0.001},
+    "d3_scale01_gamma99_term0": {"REWARD_SCALE": 0.01, "GAMMA": 0.99, "SUCCESS_TERMINAL_REWARD": 0.0},
+    "d4_scale01_gamma99_term100": {"REWARD_SCALE": 0.01, "GAMMA": 0.99, "SUCCESS_TERMINAL_REWARD": 100.0},
+    "d5_scale001_gamma99_term0": {"REWARD_SCALE": 0.001, "GAMMA": 0.99, "SUCCESS_TERMINAL_REWARD": 0.0},
+    "d6_scale001_gamma99_term1000": {"REWARD_SCALE": 0.001, "GAMMA": 0.99, "SUCCESS_TERMINAL_REWARD": 1000.0},
+    "d7_scale01_gamma997_term100": {"REWARD_SCALE": 0.01, "GAMMA": 0.997, "SUCCESS_TERMINAL_REWARD": 100.0},
+    "d8_scale001_gamma997_term1000": {"REWARD_SCALE": 0.001, "GAMMA": 0.997, "SUCCESS_TERMINAL_REWARD": 1000.0},
 }
 
 
