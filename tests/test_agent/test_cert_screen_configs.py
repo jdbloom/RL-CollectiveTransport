@@ -28,6 +28,14 @@ ARMS = {
     "b6_shape_term0_nstep5": {"PROGRESS_SHAPING_COEF": 100.0, "SUCCESS_TERMINAL_REWARD": 0.0, "N_STEP": 5},
     "b7_shape_term0_nstep5_gamma997": {"PROGRESS_SHAPING_COEF": 100.0, "SUCCESS_TERMINAL_REWARD": 0.0, "N_STEP": 5, "GAMMA": 0.997},
     "b8_nstep5_term100_gamma997": {"N_STEP": 5, "SUCCESS_TERMINAL_REWARD": 100.0, "GAMMA": 0.997},
+    "c1_mse_term0": {"CRITIC_LOSS": "mse", "SUCCESS_TERMINAL_REWARD": 0.0},
+    "c2_mse_term100": {"CRITIC_LOSS": "mse", "SUCCESS_TERMINAL_REWARD": 100.0},
+    "c3_mse": {"CRITIC_LOSS": "mse"},
+    "c4_mse_term100_gamma997": {"CRITIC_LOSS": "mse", "SUCCESS_TERMINAL_REWARD": 100.0, "GAMMA": 0.997},
+    "c5_mse_shape_term0_gamma997": {"CRITIC_LOSS": "mse", "PROGRESS_SHAPING_COEF": 100.0, "SUCCESS_TERMINAL_REWARD": 0.0, "GAMMA": 0.997},
+    "c6_mse_nstep5_term100": {"CRITIC_LOSS": "mse", "N_STEP": 5, "SUCCESS_TERMINAL_REWARD": 100.0},
+    "c7_huber_term1000": {"SUCCESS_TERMINAL_REWARD": 1000.0},
+    "c8_mse_term100_gamma99": {"CRITIC_LOSS": "mse", "SUCCESS_TERMINAL_REWARD": 100.0, "GAMMA": 0.99},
 }
 
 
