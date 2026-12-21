@@ -13,7 +13,7 @@ from src.obs_mask import ObsMask
 from src.restore_splice import RestoreSplice
 from src.contact_rule import ContactRule
 from src.actor_layout import actor_input_layout
-from src.oracle_state import OracleState, oracle_engaged_line, resolve_oracle_mode, validate_oracle_state
+from src.oracle_state import OracleState, bank_path, oracle_engaged_line, resolve_oracle_mode, validate_oracle_state
 from src.goal_rule import GoalBonusRule
 from src.progress_shaping import build_progress_shaping, progress_shaping_startup_line
 from src.success_terminal import build_success_terminal, success_terminal_startup_line, terminal_store_decision, drop_reasons, success_store_report
@@ -254,6 +254,10 @@ validate_oracle_state(
     extra_inputs_before=_restore_splice.extra_actor_inputs)
 _oracle = OracleState(_oracle_mode, seed)
 num_obs = num_obs + _oracle.extra_actor_inputs
+if _oracle_mode == 'shuffled' and test_mode:
+    _oracle_bank_file = bank_path(os.path.dirname(model_file_path), config['MODEL_NUM'])
+    _oracle_bank_ticks = _oracle.load_bank(_oracle_bank_file)
+    log.info("ORACLE_STATE_MODE shuffled: bank loaded from %s (%d ticks)", _oracle_bank_file, _oracle_bank_ticks)
 
 # #53-B: mirror the CLI --independent_learning flag into the config dict the
 # Agent receives, so choose_agent_gsp's batched gate can exclude
@@ -3082,6 +3086,10 @@ try:
                             file_name = 'Episode_'+str(ep_counter)
                             path = recording_path + "/Models/" +file_name
                             if train_mode:
+                                if _oracle_mode == 'shuffled':
+                                    _bank_file = bank_path(recording_path + "/Models", ep_counter)
+                                    log.info("ORACLE_STATE_MODE shuffled: bank saved to %s (%d ticks)",
+                                             _bank_file, _oracle.save_bank(_bank_file))
                                 if args.independent_learning:
                                     for i in range(Utility.params['num_robots']):
                                         models[i].save_model(path)

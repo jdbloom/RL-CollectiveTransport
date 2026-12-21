@@ -23,6 +23,7 @@ Layout (K = 15):
 from __future__ import annotations
 
 import math
+import os
 
 import numpy as np
 
@@ -152,6 +153,23 @@ def oracle_vectors(robot_xy, robot_yaw, payload_xy, payload_yaw, payload_vel, pa
     return out.astype(np.float32)
 
 
+def bank_path(model_dir, model_num) -> str:
+    return os.path.join(str(model_dir), f"oracle_bank_ep{int(model_num)}.npy")
+
+
+def load_bank_file(path) -> np.ndarray:
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"{KEY}=shuffled in test mode needs the oracle bank saved with the checkpoint: {path} is missing")
+    bank = np.load(path, allow_pickle=False)
+    if bank.ndim != 3 or bank.shape[1:] != (NUM_ROBOTS, K):
+        raise ValueError(f"{path}: oracle bank shape {bank.shape} != (ticks, {NUM_ROBOTS}, {K})")
+    if bank.shape[0] == 0:
+        raise ValueError(f"{path}: oracle bank has zero ticks")
+    if not np.all(np.isfinite(bank)):
+        raise ValueError(f"{path}: oracle bank has non-finite values")
+    return bank.astype(np.float32)
+
+
 class OracleState:
     def __init__(self, mode, seed):
         self.mode = mode
@@ -204,3 +222,20 @@ class OracleState:
         if self._vectors is None:
             raise RuntimeError(f"{KEY}: extend_state called before step()")
         return np.concatenate((np.asarray(state), self._vectors[robot_index]))
+
+    def bank(self) -> np.ndarray:
+        """Vectors of the most recently completed episode, (ticks, R, K) float32."""
+        done = self._current if self._current else self._previous
+        if not done:
+            return np.zeros((0, NUM_ROBOTS, K), dtype=np.float32)
+        return np.stack(done).astype(np.float32)
+
+    def save_bank(self, path) -> int:
+        bank = self.bank()
+        np.save(path, bank, allow_pickle=False)
+        return int(bank.shape[0])
+
+    def load_bank(self, path) -> int:
+        bank = load_bank_file(path)
+        self._previous = [row.copy() for row in bank]
+        return int(bank.shape[0])

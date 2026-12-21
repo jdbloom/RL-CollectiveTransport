@@ -329,3 +329,98 @@ def test_main_wiring_present():
     assert len(re.findall(r"_oracle\.extend_state\(", text)) == 2
     assert len(re.findall(r"_oracle\.step\(", text)) == 2
     assert "_oracle.start_episode()" in text
+
+
+def test_bank_round_trip(tmp_path):
+    st = OracleState("shuffled", 0)
+    st.start_episode()
+    seq = ticks(5)
+    for a in seq:
+        st.step(*a)
+    ref = oracle_trace(seq)
+    path = os_.bank_path(tmp_path, 40)
+    assert path.endswith("oracle_bank_ep40.npy")
+    assert st.save_bank(path) == 5
+    bank = np.load(path)
+    assert bank.shape == (5, R, K) and bank.dtype == np.float32
+    assert np.array_equal(bank, np.stack(ref))
+    assert os_.load_bank_file(path).shape == (5, R, K)
+
+
+def test_bank_is_empty_before_any_tick(tmp_path):
+    st = OracleState("shuffled", 0)
+    path = os_.bank_path(tmp_path, 0)
+    assert st.save_bank(path) == 0
+    assert np.load(path).shape == (0, R, K)
+
+
+def test_bank_holds_last_completed_episode_after_new_episode_starts():
+    st = OracleState("shuffled", 0)
+    st.start_episode()
+    for a in ticks(3):
+        st.step(*a)
+    st.start_episode()
+    assert st.bank().shape[0] == 3
+
+
+def test_loaded_bank_drives_first_episode_and_only_first(tmp_path):
+    src = OracleState("shuffled", 0)
+    src.start_episode()
+    for a in ticks(6):
+        src.step(*a)
+    path = os_.bank_path(tmp_path, 10)
+    src.save_bank(path)
+    bank = np.load(path)
+
+    st = OracleState("shuffled", 3)
+    assert st.load_bank(path) == 6
+    st.start_episode()
+    cur = oracle_trace(ticks(8, start=5.0))
+    first = []
+    for a in ticks(8, start=5.0):
+        v = st.step(*a).copy()
+        first.append(v)
+        assert not np.all(v == 0.0)
+        assert any(np.array_equal(v, b) for b in bank)
+        assert not any(np.array_equal(v, c) for c in cur)
+    st.start_episode()
+    second = st.step(*ticks(1)[0])
+    assert any(np.array_equal(second, c) for c in cur)
+
+
+def test_missing_bank_raises_naming_path(tmp_path):
+    path = os_.bank_path(tmp_path, 7)
+    with pytest.raises(FileNotFoundError, match="oracle_bank_ep7.npy"):
+        OracleState("shuffled", 0).load_bank(path)
+
+
+def test_empty_bank_raises_in_test_mode(tmp_path):
+    path = os_.bank_path(tmp_path, 0)
+    OracleState("shuffled", 0).save_bank(path)
+    with pytest.raises(ValueError, match="zero ticks"):
+        OracleState("shuffled", 0).load_bank(path)
+
+
+def test_bad_bank_shape_raises(tmp_path):
+    path = str(tmp_path / "oracle_bank_ep1.npy")
+    np.save(path, np.zeros((3, 2, K), dtype=np.float32))
+    with pytest.raises(ValueError, match="shape"):
+        OracleState("shuffled", 0).load_bank(path)
+
+
+@pytest.mark.parametrize("mode", ["zeros", "oracle"])
+def test_non_shuffled_modes_write_no_file_in_main_wiring(mode):
+    text = MAIN_PY.read_text()
+    assert text.count("_oracle.save_bank(") == 1
+    assert text.count("_oracle.load_bank(") == 1
+    assert "if _oracle_mode == 'shuffled':\n" in text
+    assert "if _oracle_mode == 'shuffled' and test_mode:" in text
+
+
+def test_bank_wiring_sites_order():
+    text = MAIN_PY.read_text()
+    save = text.index("_oracle.save_bank(")
+    assert text.index("model.save_model(path)") > save > text.index("if train_mode:\n                                if _oracle_mode")
+    load = text.index("_oracle.load_bank(")
+    assert text.index("model.load_model(model_file_path)") > load
+    assert load > text.index("_oracle = OracleState(")
