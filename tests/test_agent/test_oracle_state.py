@@ -321,3 +321,11 @@ def test_nonfinite_input_raises():
     st.start_episode()
     with pytest.raises(ValueError, match="non-finite"):
         st.step(rs, ob, obs, g)
+
+
+def test_main_wiring_present():
+    text = MAIN_PY.read_text()
+    assert "from src.oracle_state import" in text
+    assert len(re.findall(r"_oracle\.extend_state\(", text)) == 2
+    assert len(re.findall(r"_oracle\.step\(", text)) == 2
+    assert "_oracle.start_episode()" in text

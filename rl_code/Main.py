@@ -13,6 +13,7 @@ from src.obs_mask import ObsMask
 from src.restore_splice import RestoreSplice
 from src.contact_rule import ContactRule
 from src.actor_layout import actor_input_layout
+from src.oracle_state import OracleState, oracle_engaged_line, resolve_oracle_mode, validate_oracle_state
 from src.goal_rule import GoalBonusRule
 from src.progress_shaping import build_progress_shaping, progress_shaping_startup_line
 from src.success_terminal import build_success_terminal, success_terminal_startup_line, terminal_store_decision, drop_reasons, success_store_report
@@ -242,6 +243,18 @@ log.info("RESTORE_SPLICE: %s", _restore_splice.describe())
 # +K extension the GSP condition applies inside GSP-RL's Actor (gsp=True path).
 num_obs = num_obs + _restore_splice.extra_actor_inputs
 
+# ORACLE_STATE_MODE (src/oracle_state.py): K extra actor inputs appended AFTER the
+# actor state make_agent_state builds ([obs | gsp | oracle]); the GSP column
+# therefore stays at index num_obs_native. Off by default (strict no-op).
+_oracle_mode = resolve_oracle_mode(config)
+validate_oracle_state(
+    _oracle_mode, config, independent_learning=bool(args.independent_learning),
+    global_knowledge=bool(args.global_knowledge), share_prox_values=bool(args.share_prox_values),
+    use_gate=Utility.params['use_gate'], num_robots=Utility.params['num_robots'],
+    extra_inputs_before=_restore_splice.extra_actor_inputs)
+_oracle = OracleState(_oracle_mode, seed)
+num_obs = num_obs + _oracle.extra_actor_inputs
+
 # #53-B: mirror the CLI --independent_learning flag into the config dict the
 # Agent receives, so choose_agent_gsp's batched gate can exclude
 # independent-learning cells from the SAME condition source as the acting-loop
@@ -341,8 +354,10 @@ else:
 # GSP arm identity, logged once where the actor input layout is fixed.
 _arm_m = models[0] if args.independent_learning else model
 _arm, _arm_slot = actor_input_layout(
-    config, num_obs, getattr(_arm_m, 'gsp_network_output', None),
+    config, num_obs - _oracle.extra_actor_inputs, getattr(_arm_m, 'gsp_network_output', None),
     getattr(_arm_m, 'gsp_actor_latent_primary', False))
+_actor_width = int(_arm_m.network_input_size) if _oracle_mode is not None else None
+log.info("%s", oracle_engaged_line(_oracle_mode, _actor_width))
 if _act_as_train:
     reject_unhandled(config, _arm_m, args.independent_learning)
     _act_h5 = train_h5_path(model_file_path)
@@ -1013,6 +1028,7 @@ try:
         # RESTORE-VIA-SPLICE: advance the probe's episode clock (warm-noise
         # phase gating + first-episodes engaged-path range logging). No-op off.
         _restore_splice.set_episode(ep_counter)
+        _oracle.start_episode()
         log.info("Episode %d starting", ep_counter)
         if _offset_meter is not None:
             _offset_meter.start_episode()
@@ -1226,6 +1242,7 @@ try:
             # RESTORE-VIA-SPLICE late_splice: per-robot value the appended slot
             # carries this step (warm noise during episodes < M, else truth).
             _restore_slot = _restore_splice.slot_values(_restore_true)
+            _oracle.step(robot_stats, obj_stats, env_observations, gate_stats)
 
             for i in range(Utility.params['num_robots']):
                 g_knowledge = g_knowledge_all[i]
@@ -1272,6 +1289,9 @@ try:
                                 agent_state = model.make_agent_state(_actor_env_obs[i], global_knowledge=g_knowledge)
                             else:
                                 agent_state = _actor_env_obs[i]
+                agent_state = _oracle.extend_state(agent_state, i)
+                if _oracle_mode is not None and len(agent_state) != _actor_width:
+                    raise RuntimeError(f"ORACLE_STATE_MODE: actor state width {len(agent_state)} != {_actor_width}")
                 agent_states.append(agent_state)
                 force_mags.append(stats[i][0])
                 force_angs.append(stats[i][1])
@@ -2198,6 +2218,7 @@ try:
                     # value — mirrors the episode-init site exactly.
                     _actor_env_obs = _restore_splice.apply_early_fuse(_actor_env_obs, _restore_true)
                     _restore_slot = _restore_splice.slot_values(_restore_true)
+                    _oracle.step(robot_stats, obj_stats, env_observations, gate_stats)
 
                     _env_raw_step = [0.0] * Utility.params['num_robots']
                     _succ_stored = 0
@@ -2292,6 +2313,7 @@ try:
                                     else:
                                         new_agent_state = _actor_env_obs[i]
 
+                        new_agent_state = _oracle.extend_state(new_agent_state, i)
                         new_agent_states.append(new_agent_state)
                         # Successor-Features cumulant phi (GSP_SF_ENABLED). The GSP-RL
                         # SF head trains psi to predict the discounted sum of this
